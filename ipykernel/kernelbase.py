@@ -21,6 +21,7 @@ from datetime import datetime
 from functools import partial
 from signal import SIGINT, SIGTERM, Signals, default_int_handler, signal
 
+from .subshell import SubshellThread
 from .thread import CONTROL_THREAD_NAME
 
 if sys.platform != "win32":
@@ -745,8 +746,16 @@ class Kernel(SingletonConfigurable):
         else:
             self._shell_parent_ident.set(ident)
             self._shell_parent.set(parent)
-            # preserve the last call to set_parent
-            self._shell_context = copy_context()
+            if not self._in_subshell_thread():
+                # preserve the last call to set_parent on the main shell, used as the
+                # fallback parent for threads that have no parent of their own.
+                # Requests handled by a subshell must not redirect that output.
+                self._shell_context = copy_context()
+
+    @staticmethod
+    def _in_subshell_thread() -> bool:
+        """Whether the current thread is a subshell thread"""
+        return isinstance(threading.current_thread(), SubshellThread)
 
     def get_parent(self, channel=None):
         """Get the parent request associated with a channel.

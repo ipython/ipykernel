@@ -90,6 +90,9 @@ def test_install_kernelspec():
         assert_is_spec(os.path.join(path, "share", "jupyter", "kernels", KERNEL_NAME))
     finally:
         shutil.rmtree(path)
+        # launch_instance leaves the app as a singleton, which stops any later
+        # test from creating an IPKernelApp (MultipleInstanceError)
+        InstallIPythonKernelSpecApp.clear_instance()
 
 
 def test_install_user():

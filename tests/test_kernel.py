@@ -19,6 +19,11 @@ import psutil
 import pytest
 from IPython.paths import locate_profile
 
+try:
+    from IPython.core.history import HistoryOutput
+except ImportError:
+    HistoryOutput = None  # type: ignore[assignment,misc]
+
 from .utils import (
     TIMEOUT,
     assemble_output,
@@ -959,6 +964,7 @@ def test_context_vars():
         assert stdout.strip() == "set"
 
 
+@pytest.mark.skipif(HistoryOutput is None, reason="HistoryOutput not available")
 def test_display_history_uses_the_cell_execution_count():
     """A display published by a cell is stored under that cell's execution count (for %notebook)."""
     with new_kernel(["--ZMQDisplayPublisher.store_display_history=True"]) as kc:

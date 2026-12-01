@@ -17,7 +17,6 @@ from tempfile import TemporaryDirectory
 import IPython
 import psutil
 import pytest
-from IPython.paths import locate_profile
 
 from .utils import (
     TIMEOUT,
@@ -366,7 +365,9 @@ def test_sys_path():
 def test_sys_path_profile_dir():
     """test that sys.path doesn't get messed up when `--profile-dir` is specified"""
 
-    with new_kernel(["--profile-dir", locate_profile("default")]) as kc:
+    # a temporary profile, so this doesn't depend on an earlier test having
+    # created the default one
+    with TemporaryDirectory() as profile_dir, new_kernel(["--profile-dir", profile_dir]) as kc:
         _msg_id, _content = execute(kc=kc, code="import sys; print(repr(sys.path))")
         stdout, stderr = assemble_output(kc.get_iopub_msg)
     # for error-output on failure

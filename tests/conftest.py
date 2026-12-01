@@ -139,6 +139,21 @@ class MockIPyKernel(KernelMixin, IPythonKernel):  # type:ignore
         super().__init__(*args, **kwargs)
 
 
+@pytest.fixture
+def new_event_loop():
+    """Run a sync test with its own current asyncio event loop.
+
+    Starting a kernel calls IOLoop.current(), which needs one. Without it,
+    Python 3.12+ warns "There is no current event loop", which fails the test,
+    so the test only passed if an earlier test happened to leave a loop set.
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    yield loop
+    asyncio.set_event_loop(None)
+    loop.close()
+
+
 @pytest_asyncio.fixture()
 def kernel():
     kernel = MockKernel()

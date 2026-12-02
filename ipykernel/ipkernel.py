@@ -362,7 +362,7 @@ class IPythonKernel(KernelBase):
         def drain_wakeup_fd(reader: socket.socket) -> None:
             try:
                 reader.recv(4096)
-            except (BlockingIOError, InterruptedError):
+            except OSError:
                 pass
 
         # set the custom sigint handler during this context
@@ -375,14 +375,14 @@ class IPythonKernel(KernelBase):
             # loop.add_signal_handler() does.
             if hasattr(signal, "set_wakeup_fd"):
                 previous_wakeup_fd = signal.set_wakeup_fd(-1)
-                if previous_wakeup_fd == -1:
+                if previous_wakeup_fd == -1 and loop.is_running():
                     try:
                         wakeup_reader, wakeup_writer = socket.socketpair()
                         wakeup_reader.setblocking(False)
                         wakeup_writer.setblocking(False)
                         loop.add_reader(wakeup_reader.fileno(), drain_wakeup_fd, wakeup_reader)
                         signal.set_wakeup_fd(wakeup_writer.fileno(), warn_on_full_buffer=False)
-                    except (NotImplementedError, OSError, ValueError):
+                    except (NotImplementedError, OSError, RuntimeError, ValueError):
                         if wakeup_reader is not None:
                             try:
                                 loop.remove_reader(wakeup_reader.fileno())

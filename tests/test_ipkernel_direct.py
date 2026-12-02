@@ -2,6 +2,9 @@
 
 import asyncio
 import os
+import signal
+import threading
+import time
 
 import pytest
 import zmq
@@ -154,6 +157,16 @@ async def test_cancel_on_sigint(ipkernel: IPythonKernel) -> None:
     with ipkernel._cancel_on_sigint(future):
         pass
     future.set_result(None)
+
+async def test_cancel_on_sigint_wakes_sleeping_loop(ipkernel: IPythonKernel) -> None:
+    future = asyncio.ensure_future(asyncio.sleep(10))
+    timer = threading.Timer(0.1, os.kill, args=(os.getpid(), signal.SIGINT))
+    start = time.monotonic()
+    with ipkernel._cancel_on_sigint(future):
+        timer.start()
+        with pytest.raises(asyncio.CancelledError):
+            await future
+    assert time.monotonic() - start < 5
 
 
 def test_dispatch_debugpy(ipkernel: IPythonKernel) -> None:

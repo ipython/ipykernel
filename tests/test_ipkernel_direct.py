@@ -158,6 +158,7 @@ async def test_cancel_on_sigint(ipkernel: IPythonKernel) -> None:
         pass
     future.set_result(None)
 
+
 async def test_cancel_on_sigint_wakes_sleeping_loop(ipkernel: IPythonKernel) -> None:
     future = asyncio.ensure_future(asyncio.sleep(10))
     timer = threading.Timer(0.1, os.kill, args=(os.getpid(), signal.SIGINT))

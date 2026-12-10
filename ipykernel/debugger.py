@@ -571,9 +571,20 @@ class Debugger:
         """Handle a variables message."""
         reply = {}
         if not self.stopped_threads:
-            variables = self.variable_explorer.get_children_variables(
-                message["arguments"]["variablesReference"]
-            )
+            variable_ref = message["arguments"]["variablesReference"]
+            try:
+                variables = self.variable_explorer.get_children_variables(variable_ref)
+            except KeyError:
+                # debugpy returned the reference for a stop that is over,
+                # or that handle_stopped_event has not recorded yet.
+                return {
+                    "seq": message["seq"],
+                    "type": "response",
+                    "request_seq": message["seq"],
+                    "success": False,
+                    "command": message["command"],
+                    "message": f"Variable reference {variable_ref} is not available",
+                }
             return self._build_variables_response(message, variables)
 
         reply = await self._forward_message(message)

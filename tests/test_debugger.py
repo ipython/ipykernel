@@ -572,6 +572,46 @@ my_test()"""
     assert global_var["value"] == local_var["value"] and global_var["type"] == local_var["type"]  # noqa: PT018
 
 
+def test_variables_after_continue(kernel_with_debug):
+    # A reference from an earlier stop is no longer valid, but the client must get a reply.
+    if not debugpy:
+        return
+
+    code = """x = 1
+import time
+time.sleep(1)"""
+    r = wait_for_debug_request(kernel_with_debug, "dumpCell", {"code": code})
+    source = r["body"]["sourcePath"]
+    wait_for_debug_request(
+        kernel_with_debug,
+        "setBreakpoints",
+        {"breakpoints": [{"line": 1}], "source": {"path": source}, "sourceModified": False},
+    )
+    wait_for_debug_request(kernel_with_debug, "configurationDone")
+    kernel_with_debug.execute(code)
+
+    def wait_for_event(event):
+        while True:
+            msg = kernel_with_debug.get_iopub_msg(timeout=TIMEOUT)
+            if msg["msg_type"] == "debug_event" and msg["content"]["event"] == event:
+                return msg["content"]["body"]
+
+    thread_id = wait_for_event("stopped")["threadId"]
+    stacks = wait_for_debug_request(kernel_with_debug, "stackTrace", {"threadId": thread_id})
+    frame_id = stacks["body"]["stackFrames"][0]["id"]
+    scopes = wait_for_debug_request(kernel_with_debug, "scopes", {"frameId": frame_id})
+    ref = scopes["body"]["scopes"][0]["variablesReference"]
+
+    wait_for_debug_request(kernel_with_debug, "continue", {"threadId": thread_id})
+    wait_for_event("continued")
+
+    reply = wait_for_debug_request(kernel_with_debug, "variables", {"variablesReference": ref})
+    assert reply["type"] == "response"
+    assert reply["command"] == "variables"
+    assert reply["success"] is False
+    assert str(ref) in reply["message"]
+
+
 def test_copy_to_globals_rejects_non_identifier(kernel_with_debug):
     # A dstVariableName that is not a valid identifier would break out of the
     # single-quoted globals()['...'] expression forwarded to setExpression.

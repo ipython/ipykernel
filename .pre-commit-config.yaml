@@ -22,7 +22,7 @@ repos:
       - id: trailing-whitespace
 
   - repo: https://github.com/python-jsonschema/check-jsonschema
-    rev: 0.38.0
+    rev: 0.38.2
     hooks:
       - id: check-github-workflows
 
@@ -32,14 +32,14 @@ repos:
       - id: mdformat
         additional_dependencies: [mdformat-footnote]
 
-  - repo: https://github.com/pre-commit/mirrors-prettier
-    rev: "v4.0.0-alpha.8"
+  - repo: https://github.com/rbubley/mirrors-prettier
+    rev: "v3.9.10"
     hooks:
       - id: prettier
         types_or: [yaml, html, json]
 
   - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: "v2.3.0"
+    rev: "v2.4.0"
     hooks:
       - id: mypy
         files: ipykernel
@@ -73,7 +73,6 @@ repos:
         additional_dependencies:
           - "pyyaml"
           - "packaging"
-          - "tomli; python_version < '3.11'"
 
   - repo: https://github.com/adamchainz/blacken-docs
     rev: "1.20.0"
@@ -95,7 +94,7 @@ repos:
       - id: rst-inline-touching-normal
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.2
+    rev: v0.17.1
     hooks:
       - id: ruff-check
         types_or: [python, jupyter]
@@ -104,7 +103,7 @@ repos:
         types_or: [python, jupyter]
 
   - repo: https://github.com/scientific-python/cookie
-    rev: "2026.06.18"
+    rev: "2026.08.14"
     hooks:
       - id: sp-repo-review
         additional_dependencies: ["repo-review[cli]"]

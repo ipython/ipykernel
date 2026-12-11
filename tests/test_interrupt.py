@@ -4,6 +4,7 @@
 # Distributed under the terms of the Modified BSD License.
 from __future__ import annotations
 
+import _thread
 import os
 import queue
 import signal
@@ -55,6 +56,53 @@ def cleanup_and_reraise(state):
 def never_catches(state):
     while True:
         time.sleep(0.005)
+
+
+def swallow_around_a_loop(state, deadline):
+    while True:
+        try:
+            while True:
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.005)
+        except BaseException:
+            state["caught"] += 1
+
+
+def swallow_twice(state, deadline):
+    while time.monotonic() < deadline:
+        try:
+            swallow_until(state, deadline)
+        except BaseException:
+            state["caught outside"] += 1
+
+
+def swallow_in_a_context(state, context):
+    while True:
+        try:
+            with context:
+                time.sleep(0.005)
+        except BaseException:
+            state["caught"] += 1
+
+
+def swallow_with_finally(state):
+    while True:
+        try:
+            try:
+                state["entered"] += 1
+                time.sleep(0.005)
+            finally:
+                state["left"] += 1
+        except BaseException:
+            state["caught"] += 1
+
+
+def run_code(function, *args):
+    try:
+        function(*args)
+    except BaseException as error:
+        return error
 """
 
 
@@ -69,12 +117,15 @@ def _namespace(filename):
 USER = _namespace("<user cell>")
 KERNEL = _namespace(os.path.join(os.path.dirname(IPython.__file__), "pretend.py"))
 
+#: catches as IPython does, which ends the escalation
+run_code = KERNEL["run_code"]
+
 
 @contextmanager
-def escalator(settle=SETTLE, window=WINDOW):
+def escalator(settle=SETTLE, window=WINDOW, report=None):
     """Arm an escalator on the real SIGINT path, as pre_handler_hook does."""
     reports: list[str] = []
-    esc = InterruptEscalator(report=reports.append, settle=settle, window=window)
+    esc = InterruptEscalator(report=report or reports.append, settle=settle, window=window)
 
     def handler(signum, frame):
         esc.note_interrupt()
@@ -91,12 +142,18 @@ def escalator(settle=SETTLE, window=WINDOW):
 
 def _interrupt_in(delay):
     """Ask the main thread to run its SIGINT handler, as SIGINT would."""
-    import _thread
-
     timer = threading.Timer(delay, _thread.interrupt_main)
     timer.daemon = True
     timer.start()
     return timer
+
+
+@contextmanager
+def forced_interrupt():
+    """Interrupt in 0.2 s, and again as soon as the notice is out."""
+    with escalator(report=lambda message: _thread.interrupt_main()):
+        _interrupt_in(0.2)
+        yield
 
 
 def test_second_interrupt_forces_the_cell_to_stop():
@@ -104,12 +161,44 @@ def test_second_interrupt_forces_the_cell_to_stop():
     with escalator() as reports:
         _interrupt_in(0.2)
         _interrupt_in(0.6)
-        with pytest.raises(ForcedInterrupt) as excinfo:
-            USER["swallow_forever"](state)
+        error = run_code(USER["swallow_forever"], state)
     assert reports == [MESSAGE.format(window=WINDOW)]
-    assert "<user cell>" in str(excinfo.value)
-    assert "swallow_forever" in str(excinfo.value)
-    assert state["caught"] == 1
+    assert isinstance(error, ForcedInterrupt)
+    assert "<user cell>" in str(error)
+    assert "swallow_forever" in str(error)
+    assert state["caught"] == 2
+
+
+def test_forced_interrupt_leaves_a_try_around_a_loop():
+    state = {"caught": 0}
+    with forced_interrupt():
+        error = run_code(USER["swallow_around_a_loop"], state, time.monotonic() + 2)
+    assert isinstance(error, ForcedInterrupt)
+    assert state["caught"] == 2
+
+
+def test_forced_interrupt_leaves_an_outer_handler():
+    state = {"caught": 0, "caught outside": 0}
+    with forced_interrupt():
+        error = run_code(USER["swallow_twice"], state, time.monotonic() + 2)
+    assert isinstance(error, ForcedInterrupt)
+    assert state == {"caught": 2, "caught outside": 1}
+
+
+def test_forced_interrupt_leaves_a_context_manager():
+    lock = threading.Lock()
+    with forced_interrupt():
+        error = run_code(USER["swallow_in_a_context"], {"caught": 0}, lock)
+    assert isinstance(error, ForcedInterrupt)
+    assert not lock.locked()
+
+
+def test_forced_interrupt_runs_finally():
+    state = {"caught": 0, "entered": 0, "left": 0}
+    with forced_interrupt():
+        error = run_code(USER["swallow_with_finally"], state)
+    assert isinstance(error, ForcedInterrupt)
+    assert state["left"] == state["entered"]
 
 
 def test_one_interrupt_only_warns():
@@ -213,6 +302,7 @@ def test_forced_interrupt_end_to_end():
         reply = get_reply(kc, msg_id, TIMEOUT)
         assert reply["content"]["status"] == "error"
         assert reply["content"]["ename"] == "ForcedInterrupt"
+        assert "interrupt.py" not in "".join(reply["content"]["traceback"])
 
         # the kernel survives, and only the first interrupt was swallowed
         msg_id = kc.execute("print(swallowed)")

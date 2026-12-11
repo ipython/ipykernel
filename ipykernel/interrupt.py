@@ -4,6 +4,7 @@
 # Distributed under the terms of the Modified BSD License.
 from __future__ import annotations
 
+import dis
 import signal
 import sys
 import threading
@@ -31,7 +32,14 @@ MESSAGE = (
     "Interrupt again within {window:.0f} seconds to force it to stop."
 )
 
-_available = sys.version_info >= (3, 12)
+# get(): the import must not fail on an interpreter with other opcodes
+_PUSH_EXC_INFO = dis.opmap.get("PUSH_EXC_INFO")
+_POP_EXCEPT = dis.opmap.get("POP_EXCEPT")
+_RERAISE = dis.opmap.get("RERAISE")
+
+# without these opcodes a handler that swallows cannot be told from one that
+# re-raises, and the kernel must not offer a forced interrupt that it cannot do
+_available = sys.version_info >= (3, 12) and None not in (_PUSH_EXC_INFO, _POP_EXCEPT, _RERAISE)
 
 
 class ForcedInterrupt(BaseException):
@@ -104,9 +112,15 @@ class InterruptEscalator:
     ``EXCEPTION_HANDLED`` event of :mod:`sys.monitoring` reports every caught
     exception, which lets the kernel see that happen.
 
-    Raising from that callback delivers the exception at the moment the
-    ``except`` block is entered. That point is outside the ``try`` which caught
-    the interrupt, so the raise escapes the loop instead of being caught again.
+    A forced interrupt starts as one more ``KeyboardInterrupt``. From then on,
+    each handler that catches the interrupt is followed with ``INSTRUCTION``
+    events to its end. A handler that re-raises is left alone, so ``finally``
+    blocks and context managers do their work. A handler that ends without
+    re-raising has swallowed the interrupt, and :exc:`ForcedInterrupt` is raised
+    from the instruction after it. That point is outside the ``try`` which
+    caught the interrupt, so the raise is not caught by it again. An outer
+    handler that swallows the :exc:`ForcedInterrupt` gets the same treatment,
+    until the message handler ends.
 
     Needs Python 3.12. On older versions every method here does nothing.
     """
@@ -125,10 +139,17 @@ class InterruptEscalator:
         self._claimed = False
         self._watching = False
         self._offered_at: float | None = None
-        self._force = False
+        self._forcing = False
         self._timer: threading.Timer | None = None
         # where an interrupt was raised, until its traceback is cut there
         self._raised_in: FrameType | None = None
+        # the handler that is followed to see whether it swallows
+        self._code: CodeType | None = None
+        self._bytecode = b""
+        self._frame: FrameType | None = None
+        self._handler = 0
+        self._depth = 0
+        self._swallowed = False
 
     @property
     def available(self) -> bool:
@@ -169,8 +190,11 @@ class InterruptEscalator:
             frame = frame.f_back
         self._raised_in = frame
         offered = self._offered_at
-        if offered is not None and time.monotonic() - offered <= self._window:
-            self._force = True
+        if offered is not None:
+            if time.monotonic() - offered <= self._window:
+                self._forcing = True
+            else:
+                self._offered_at = None
         self._watch(True)
 
     # -- sys.monitoring ---------------------------------------------------
@@ -179,6 +203,9 @@ class InterruptEscalator:
         if threading.get_ident() != self._thread_ident:
             return
         if not isinstance(exception, (KeyboardInterrupt, ForcedInterrupt)):
+            if self._offered_at is not None and not self._forcing:
+                # no interrupt is on its way between the notice and the next one
+                self._watch(False)
             return
         frame, self._raised_in = self._raised_in, None
         if frame is not None:
@@ -186,18 +213,57 @@ class InterruptEscalator:
         if code.co_filename.startswith(self._kernel_dirs):
             # the kernel or IPython caught it, which means it worked
             return
-        if self._force:
-            self._force = False
-            self._offered_at = None
-            self._cancel_timer()
-            self._watch(False)
-            msg = f"interrupt was caught and ignored at {_location(code, offset)}"
-            raise ForcedInterrupt(msg)
-        if self._offered_at is None and self._timer is None:
+        if self._forcing:
+            self._follow(code, offset, sys._getframe(1))
+        elif self._offered_at is None and self._timer is None:
             self._start_timer(self._settle, self._offer)
 
+    def _follow(self, code: CodeType, offset: int, frame: FrameType) -> None:
+        """Watch the handler at ``offset`` of ``frame`` until it ends."""
+        mon = sys.monitoring
+        if code is not self._code:
+            self._unfollow()
+            self._code = code
+            self._bytecode = code.co_code
+            mon.set_local_events(TOOL_ID, code, mon.events.INSTRUCTION)
+        self._frame = frame
+        self._handler = offset
+        self._depth = 0
+        self._swallowed = False
+
+    def _unfollow(self) -> None:
+        code, self._code = self._code, None
+        self._frame = None
+        if code is not None:
+            sys.monitoring.set_local_events(TOOL_ID, code, 0)
+
+    def _on_instruction(self, code: CodeType, offset: int) -> None:
+        if sys._getframe(1) is not self._frame:
+            # another call of the same function
+            return
+        if self._swallowed:
+            handler = self._handler
+            self._raised_in = self._frame
+            self._unfollow()
+            msg = f"interrupt was caught and ignored at {_location(code, handler)}"
+            raise ForcedInterrupt(msg)
+        op = self._bytecode[offset]
+        if op == _PUSH_EXC_INFO:
+            self._depth += 1
+        elif op == _POP_EXCEPT:
+            # nested handlers push and pop too: only the outermost pop counts
+            self._depth -= 1
+            if self._depth <= 0:
+                if self._bytecode[offset + 2] == _RERAISE:
+                    self._unfollow()
+                else:
+                    # raise once the pop has restored the exception state
+                    self._swallowed = True
+        elif op == _RERAISE and self._depth <= 0:
+            self._unfollow()
+
     def _claim(self) -> bool:
-        """Take the monitoring tool id, held only while an interrupt is live."""
+        """Take the monitoring tool id, held from the first interrupt on."""
         mon = sys.monitoring
         if self._claimed:
             return True
@@ -207,6 +273,7 @@ class InterruptEscalator:
             # another tool holds the id; escalation is unavailable
             return False
         mon.register_callback(TOOL_ID, mon.events.EXCEPTION_HANDLED, self._on_exception_handled)
+        mon.register_callback(TOOL_ID, mon.events.INSTRUCTION, self._on_instruction)
         self._claimed = True
         return True
 
@@ -227,10 +294,12 @@ class InterruptEscalator:
         Never called from the monitoring callback: freeing a tool id while one
         of its own callbacks is on the stack is not worth the risk.
         """
+        self._unfollow()
         self._watch(False)
         if self._claimed:
             mon = sys.monitoring
             mon.register_callback(TOOL_ID, mon.events.EXCEPTION_HANDLED, None)
+            mon.register_callback(TOOL_ID, mon.events.INSTRUCTION, None)
             mon.free_tool_id(TOOL_ID)
             self._claimed = False
 
@@ -254,22 +323,14 @@ class InterruptEscalator:
             # the handler finished: the interrupt did its job after all
             return
         self._offered_at = time.monotonic()
-        self._start_timer(self._window, self._expire)
         try:
             self._report(MESSAGE.format(window=self._window))
         except Exception:  # noqa: S110
             pass
 
-    def _expire(self) -> None:
-        """Close the escalation window and stop watching."""
-        self._timer = None
-        self._offered_at = None
-        self._force = False
-        self._release()
-
     def _reset(self) -> None:
         self._cancel_timer()
         self._release()
         self._offered_at = None
-        self._force = False
+        self._forcing = False
         self._raised_in = None

@@ -336,6 +336,53 @@ trio.run(main)
     assert reply["content"]["ename"] == "KeyboardInterrupt"
 
 
+COMM = """
+import time
+from comm import create_comm
+
+def swallow(msg):
+    while True:
+        try:
+            time.sleep(0.05)
+        except BaseException:
+            pass
+
+comm = create_comm(target_name="test")
+comm.on_msg(swallow)
+"""
+
+
+def _wait_for_iopub(kc, msg_type, parent_id=None, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            msg = kc.get_iopub_msg(timeout=0.5)
+        except queue.Empty:
+            continue
+        if msg["msg_type"] == msg_type and parent_id in (None, msg["parent_header"]["msg_id"]):
+            return msg
+    return None
+
+
+def test_forced_interrupt_of_a_comm_handler_leaves_the_kernel_idle():
+    with new_kernel() as kc:
+        km = kc.parent
+        kc.execute(COMM)
+        comm_id = _wait_for_iopub(kc, "comm_open")["content"]["comm_id"]
+        msg = kc.session.msg("comm_msg", {"comm_id": comm_id, "data": {}})
+        kc.shell_channel.send(msg)
+        msg_id = msg["header"]["msg_id"]
+        assert _wait_for_iopub(kc, "status", msg_id)["content"]["execution_state"] == "busy"
+
+        km.interrupt_kernel()
+        assert "Interrupt again" in _wait_for_stderr(kc)
+
+        km.interrupt_kernel()
+        status = _wait_for_iopub(kc, "status", msg_id, timeout=5)
+        assert status is not None
+        assert status["content"]["execution_state"] == "idle"
+
+
 def test_forced_interrupt_end_to_end():
     with new_kernel() as kc:
         km = kc.parent

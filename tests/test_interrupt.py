@@ -98,6 +98,17 @@ def swallow_with_finally(state):
             state["caught"] += 1
 
 
+def swallow_converted(state, deadline):
+    while time.monotonic() < deadline:
+        try:
+            try:
+                time.sleep(0.005)
+            except KeyboardInterrupt:
+                raise RuntimeError("aborted") from None
+        except Exception:
+            state["caught"] += 1
+
+
 def run_code(function, *args):
     try:
         function(*args)
@@ -183,6 +194,14 @@ def test_forced_interrupt_leaves_an_outer_handler():
         error = run_code(USER["swallow_twice"], state, time.monotonic() + 2)
     assert isinstance(error, ForcedInterrupt)
     assert state == {"caught": 2, "caught outside": 1}
+
+
+def test_forced_interrupt_leaves_a_handler_of_the_exception_that_replaced_it():
+    state = {"caught": 0}
+    with forced_interrupt():
+        error = run_code(USER["swallow_converted"], state, time.monotonic() + 2)
+    assert isinstance(error, ForcedInterrupt)
+    assert state["caught"] == 2
 
 
 def test_forced_interrupt_leaves_a_context_manager():

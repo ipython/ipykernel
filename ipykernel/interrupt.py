@@ -141,7 +141,8 @@ class InterruptEscalator:
     from the instruction after it. That point is outside the ``try`` which
     caught the interrupt, so the raise is not caught by it again. An outer
     handler that swallows the :exc:`ForcedInterrupt` gets the same treatment,
-    until the message handler ends.
+    and so does the handler of an exception that was raised in place of the
+    interrupt, until the message handler ends.
 
     Needs Python 3.12. On older versions every method here does nothing.
     """
@@ -174,6 +175,10 @@ class InterruptEscalator:
         self._handler = 0
         self._depth = 0
         self._swallowed = False
+        # what the followed frame caught last, and what left a followed handler
+        # in place of the interrupt, as Abort does in Click
+        self._handled: BaseException | None = None
+        self._replacement: BaseException | None = None
 
     @property
     def available(self) -> bool:
@@ -222,7 +227,12 @@ class InterruptEscalator:
     def _on_exception_handled(self, code: CodeType, offset: int, exception: BaseException) -> None:
         if threading.get_ident() != self._thread_ident:
             return
-        if not isinstance(exception, (KeyboardInterrupt, ForcedInterrupt)):
+        if self._frame is not None and sys._getframe(1) is self._frame:
+            self._handled = exception
+        if (
+            not isinstance(exception, (KeyboardInterrupt, ForcedInterrupt))
+            and exception is not self._replacement
+        ):
             if self._offered_at is not None and not self._forcing:
                 # no interrupt is on its way between the notice and the next one
                 self._watch(False)
@@ -254,6 +264,7 @@ class InterruptEscalator:
     def _unfollow(self) -> None:
         code, self._code = self._code, None
         self._frame = None
+        self._handled = None
         if code is not None:
             sys.monitoring.set_local_events(TOOL_ID, code, 0)
 
@@ -275,6 +286,8 @@ class InterruptEscalator:
             self._depth -= 1
             if self._depth <= 0:
                 if self._bytecode[offset + 2] == _RERAISE:
+                    # an exception leaves the handler: it stands for the interrupt
+                    self._replacement = self._handled
                     self._unfollow()
                 else:
                     # raise once the pop has restored the exception state
@@ -354,3 +367,4 @@ class InterruptEscalator:
         self._offered_at = None
         self._forcing = False
         self._raised_in = None
+        self._replacement = None

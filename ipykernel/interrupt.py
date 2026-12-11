@@ -104,6 +104,27 @@ def _kernel_dirs() -> tuple[str, ...]:
     return tuple(dirs)
 
 
+class _DefaultIntHandler:
+    """What :func:`signal.default_int_handler` does, after a call to ``note``.
+
+    Trio and Twisted put their own SIGINT handler in place only when they find
+    the default one, so this compares equal to it.
+    """
+
+    def __init__(self, note: t.Callable[[FrameType | None], None]) -> None:
+        self._note = note
+
+    def __call__(self, signum: int, frame: FrameType | None) -> None:
+        self._note(frame)
+        signal.default_int_handler(signum, frame)
+
+    def __eq__(self, other: object) -> bool:
+        return other is self or other is signal.default_int_handler
+
+    def __hash__(self) -> int:
+        return hash(signal.default_int_handler)
+
+
 class InterruptEscalator:
     """Notice that an interrupt was ignored, and force the next one through.
 
@@ -131,6 +152,9 @@ class InterruptEscalator:
         window: float = WINDOW,
         settle: float = SETTLE,
     ) -> None:
+        #: SIGINT handler that raises KeyboardInterrupt, and watches for the
+        #: code ignoring it
+        self.sigint_handler = _DefaultIntHandler(self.note_interrupt)
         self._report = report
         self._window = window
         self._settle = settle
@@ -171,11 +195,6 @@ class InterruptEscalator:
             return
         self._thread_ident = None
         self._reset()
-
-    def sigint_handler(self, signum: int, frame: FrameType | None) -> None:
-        """Raise KeyboardInterrupt, and watch for the code ignoring it."""
-        self.note_interrupt(frame)
-        signal.default_int_handler(signum, frame)
 
     def note_interrupt(self, frame: FrameType | None = None) -> None:
         """Record that an interrupt is being delivered.

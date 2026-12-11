@@ -229,6 +229,12 @@ def test_an_honoured_interrupt_is_quiet():
     assert reports == []
 
 
+def test_the_signal_handler_passes_for_the_default_one():
+    """Trio and Twisted handle SIGINT themselves only when they find the default handler."""
+    handler = InterruptEscalator(report=print).sigint_handler
+    assert handler == signal.default_int_handler
+
+
 def test_a_catch_inside_the_kernel_is_quiet():
     """IPython's own ``except`` means the interrupt worked, not that it was lost."""
     state = {"caught": 0}
@@ -287,6 +293,29 @@ def test_an_interrupt_shows_no_kernel_frames():
     traceback = "".join(reply["content"]["traceback"])
     assert "ipkernel.py" not in traceback
     assert "interrupt.py" not in traceback
+
+
+def test_trio_handles_the_interrupt_itself():
+    pytest.importorskip("trio")
+    code = """
+import trio
+
+async def main():
+    try:
+        print("started")
+        await trio.sleep_forever()
+    finally:
+        print("cleaned up")
+
+trio.run(main)
+"""
+    with new_kernel() as kc:
+        msg_id = kc.execute(code)
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+        kc.parent.interrupt_kernel()
+        assert _wait_for_stream(kc, "stdout") == "cleaned up\n"
+        reply = get_reply(kc, msg_id, TIMEOUT)
+    assert reply["content"]["ename"] == "KeyboardInterrupt"
 
 
 def test_forced_interrupt_end_to_end():

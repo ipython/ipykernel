@@ -336,14 +336,10 @@ class IPythonKernel(KernelBase):
         """Tell the user that the running code is ignoring interrupts."""
         print(message, file=sys.stderr)
 
-    def _sigint_handler(self, signum, frame):
-        """Raise KeyboardInterrupt, and watch for the code ignoring it."""
-        self._interrupts.note_interrupt()
-        signal.default_int_handler(signum, frame)
-
     def pre_handler_hook(self):
         """Install the SIGINT handler for the duration of a message handler."""
-        handler = self._sigint_handler if self.escalate_interrupts else signal.default_int_handler
+        escalate = self.escalate_interrupts and self._interrupts.available
+        handler = self._interrupts.sigint_handler if escalate else signal.default_int_handler
         # off the main thread (subshells) this raises, which leaves the
         # escalator disarmed, and signals do not reach those threads anyway
         self.saved_sigint_handler = signal.signal(signal.SIGINT, handler)

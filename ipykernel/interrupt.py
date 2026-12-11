@@ -4,12 +4,13 @@
 # Distributed under the terms of the Modified BSD License.
 from __future__ import annotations
 
+import signal
 import sys
 import threading
 import time
 import typing as t
 from pathlib import Path
-from types import CodeType
+from types import CodeType, FrameType
 
 # ``sys.monitoring`` reserves tool ids 0 (debugger), 1 (coverage), 2 (profiler)
 # and 5 (optimizer). Ids 3 and 4 are free for general use.
@@ -64,6 +65,20 @@ def _location(code: CodeType, offset: int) -> str:
     return f"{code.co_filename}, line {_line_of(code, offset)}, in {code.co_name}"
 
 
+def _cut_traceback(exception: BaseException, frame: FrameType) -> None:
+    """End the traceback of ``exception`` at ``frame``.
+
+    The SIGINT handler and the monitoring callbacks are Python functions, so
+    they would show as the innermost frames of the exceptions they raise.
+    """
+    tb = exception.__traceback__
+    while tb is not None:
+        if tb.tb_frame is frame:
+            tb.tb_next = None
+            return
+        tb = tb.tb_next
+
+
 def _kernel_dirs() -> tuple[str, ...]:
     """Directories whose code is the kernel's own, not the user's.
 
@@ -112,6 +127,8 @@ class InterruptEscalator:
         self._offered_at: float | None = None
         self._force = False
         self._timer: threading.Timer | None = None
+        # where an interrupt was raised, until its traceback is cut there
+        self._raised_in: FrameType | None = None
 
     @property
     def available(self) -> bool:
@@ -134,13 +151,23 @@ class InterruptEscalator:
         self._thread_ident = None
         self._reset()
 
-    def note_interrupt(self) -> None:
+    def sigint_handler(self, signum: int, frame: FrameType | None) -> None:
+        """Raise KeyboardInterrupt, and watch for the code ignoring it."""
+        self.note_interrupt(frame)
+        signal.default_int_handler(signum, frame)
+
+    def note_interrupt(self, frame: FrameType | None = None) -> None:
         """Record that an interrupt is being delivered.
 
+        ``frame`` is where the caller is about to raise KeyboardInterrupt.
         Runs inside the SIGINT handler, so it must not raise.
         """
         if not _available or self._thread_ident is None:
             return
+        # the interrupt can arrive while one of the callbacks below runs
+        while frame is not None and frame.f_globals is globals():
+            frame = frame.f_back
+        self._raised_in = frame
         offered = self._offered_at
         if offered is not None and time.monotonic() - offered <= self._window:
             self._force = True
@@ -153,6 +180,9 @@ class InterruptEscalator:
             return
         if not isinstance(exception, (KeyboardInterrupt, ForcedInterrupt)):
             return
+        frame, self._raised_in = self._raised_in, None
+        if frame is not None:
+            _cut_traceback(exception, frame)
         if code.co_filename.startswith(self._kernel_dirs):
             # the kernel or IPython caught it, which means it worked
             return
@@ -242,3 +272,4 @@ class InterruptEscalator:
         self._release()
         self._offered_at = None
         self._force = False
+        self._raised_in = None

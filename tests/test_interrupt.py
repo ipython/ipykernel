@@ -172,16 +172,32 @@ while True:
 """
 
 
-def _wait_for_stderr(kc, timeout=20):
+def _wait_for_stream(kc, name, timeout=20):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             msg = kc.get_iopub_msg(timeout=0.5)
         except queue.Empty:
             continue
-        if msg["msg_type"] == "stream" and msg["content"]["name"] == "stderr":
+        if msg["msg_type"] == "stream" and msg["content"]["name"] == name:
             return msg["content"]["text"]
     return ""
+
+
+def _wait_for_stderr(kc, timeout=20):
+    return _wait_for_stream(kc, "stderr", timeout)
+
+
+def test_an_interrupt_shows_no_kernel_frames():
+    with new_kernel() as kc:
+        msg_id = kc.execute("print('started')\nwhile True: pass")
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+        kc.parent.interrupt_kernel()
+        reply = get_reply(kc, msg_id, TIMEOUT)
+    assert reply["content"]["ename"] == "KeyboardInterrupt"
+    traceback = "".join(reply["content"]["traceback"])
+    assert "ipkernel.py" not in traceback
+    assert "interrupt.py" not in traceback
 
 
 def test_forced_interrupt_end_to_end():

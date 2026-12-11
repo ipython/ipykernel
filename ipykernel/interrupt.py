@@ -191,7 +191,8 @@ class InterruptEscalator:
 
     def stop(self) -> None:
         """Disarm once the message handler is done."""
-        if not _available:
+        if not _available or threading.get_ident() != self._thread_ident:
+            # a subshell thread also ends its message handlers with this call
             return
         self._thread_ident = None
         self._reset()

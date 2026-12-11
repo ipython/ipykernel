@@ -229,6 +229,24 @@ def test_an_honoured_interrupt_is_quiet():
     assert reports == []
 
 
+def test_a_request_that_ends_on_another_thread_leaves_the_escalator_armed():
+    reports: list[str] = []
+    esc = InterruptEscalator(report=reports.append, settle=SETTLE)
+    saved = signal.signal(signal.SIGINT, esc.sigint_handler)
+    esc.start()
+    try:
+        # a subshell thread runs post_handler_hook as well
+        subshell = threading.Thread(target=esc.stop)
+        subshell.start()
+        subshell.join()
+        _interrupt_in(0.2)
+        USER["swallow_until"]({"caught": 0}, time.monotonic() + 0.8)
+    finally:
+        esc.stop()
+        signal.signal(signal.SIGINT, saved)
+    assert len(reports) == 1
+
+
 def test_the_signal_handler_passes_for_the_default_one():
     """Trio and Twisted handle SIGINT themselves only when they find the default handler."""
     handler = InterruptEscalator(report=print).sigint_handler

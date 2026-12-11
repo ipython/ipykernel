@@ -16,7 +16,7 @@ from contextlib import contextmanager
 import IPython
 import pytest
 
-from ipykernel.interrupt import MESSAGE, ForcedInterrupt, InterruptEscalator
+from ipykernel._interrupt import MESSAGE, ForcedInterrupt, InterruptEscalator
 
 from .utils import TIMEOUT, get_reply, new_kernel
 

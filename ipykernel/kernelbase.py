@@ -57,8 +57,8 @@ from zmq.eventloop.zmqstream import ZMQStream
 
 from ipykernel.jsonutil import json_clean
 
+from ._interrupt import ForcedInterrupt
 from ._version import kernel_protocol_version
-from .interrupt import ForcedInterrupt
 from .iostream import OutStream
 from .subshell_manager import UnknownSubshellError
 from .utils import LazyDict, _async_in_context

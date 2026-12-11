@@ -19,11 +19,11 @@ from IPython.utils.tokenutil import line_at_cursor, token_at_cursor
 from traitlets import Any, Bool, HasTraits, Instance, List, Type, default, observe, observe_compat
 from zmq.eventloop.zmqstream import ZMQStream
 
+from ._interrupt import InterruptEscalator
 from .comm.comm import BaseComm
 from .comm.manager import CommManager
 from .compiler import XCachingCompiler
 from .eventloops import _use_appnope
-from .interrupt import InterruptEscalator
 from .kernelbase import Kernel as KernelBase
 from .kernelbase import _accepts_parameters
 from .zmqshell import ZMQInteractiveShell
@@ -92,8 +92,8 @@ class IPythonKernel(KernelBase):
 
         A KeyboardInterrupt can be swallowed by a bare ``except``, which leaves
         the Stop button looking broken. When that happens the kernel says so and
-        raises ``ipykernel.interrupt.ForcedInterrupt`` if the user interrupts
-        again shortly after. Needs Python 3.12.
+        raises ``ForcedInterrupt`` if the user interrupts again shortly after.
+        Needs Python 3.12.
         """,
     ).tag(config=True)
 

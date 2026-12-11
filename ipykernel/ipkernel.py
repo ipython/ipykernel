@@ -378,6 +378,7 @@ class IPythonKernel(KernelBase):
             if self._runs_cell_code(frame):
                 self._interrupts.note_interrupt(frame)
                 raise KeyboardInterrupt
+            self._interrupts.note_interrupt(arrives_as=asyncio.CancelledError)
             # cancel here, as asyncio.Runner does: a callback would wait for
             # the tasks that are ready to run, and those may block as well.
             # Every interrupt cancels again, because the coroutine may have

@@ -104,6 +104,9 @@ def _kernel_dirs() -> tuple[str, ...]:
     return tuple(dirs)
 
 
+_TYPES: tuple[type[BaseException], ...] = (KeyboardInterrupt, ForcedInterrupt)
+
+
 class _DefaultIntHandler:
     """What :func:`signal.default_int_handler` does, after a call to ``note``.
 
@@ -161,6 +164,8 @@ class InterruptEscalator:
         self._settle = settle
         self._kernel_dirs = _kernel_dirs()
         self._thread_ident: int | None = None
+        # the exceptions that an interrupt reaches the code as
+        self._types: tuple[type[BaseException], ...] = _TYPES
         self._claimed = False
         self._watching = False
         self._offered_at: float | None = None
@@ -202,10 +207,16 @@ class InterruptEscalator:
         self._thread_ident = None
         self._reset()
 
-    def note_interrupt(self, frame: FrameType | None = None) -> None:
+    def note_interrupt(
+        self,
+        frame: FrameType | None = None,
+        arrives_as: type[BaseException] | None = None,
+    ) -> None:
         """Record that an interrupt is being delivered.
 
         ``frame`` is where the caller is about to raise KeyboardInterrupt.
+        A caller that delivers the interrupt in another way, such as the
+        cancellation of a task, names the exception with ``arrives_as``.
         Runs inside the SIGINT handler, so it must not raise.
         """
         if not _available or self._thread_ident is None:
@@ -214,6 +225,8 @@ class InterruptEscalator:
         while frame is not None and frame.f_globals is globals():
             frame = frame.f_back
         self._raised_in = frame
+        if arrives_as is not None and arrives_as not in self._types:
+            self._types = (*self._types, arrives_as)
         offered = self._offered_at
         if offered is not None:
             if time.monotonic() - offered <= self._window:
@@ -229,10 +242,7 @@ class InterruptEscalator:
             return
         if self._frame is not None and sys._getframe(1) is self._frame:
             self._handled = exception
-        if (
-            not isinstance(exception, (KeyboardInterrupt, ForcedInterrupt))
-            and exception is not self._replacement
-        ):
+        if not isinstance(exception, self._types) and exception is not self._replacement:
             if self._offered_at is not None and not self._forcing:
                 # no interrupt is on its way between the notice and the next one
                 self._watch(False)
@@ -367,4 +377,5 @@ class InterruptEscalator:
         self._offered_at = None
         self._forcing = False
         self._raised_in = None
+        self._types = _TYPES
         self._replacement = None

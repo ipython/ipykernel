@@ -407,6 +407,30 @@ await asyncio.gather(*[asyncio.create_task(block(i)) for i in range(6)])
     assert "5" not in stdout
 
 
+def test_forced_interrupt_of_an_async_cell():
+    code = """
+import asyncio
+
+print("started")
+while True:
+    try:
+        await asyncio.sleep(0.05)
+    except BaseException:
+        pass
+"""
+    with new_kernel() as kc:
+        km = kc.parent
+        msg_id = kc.execute(code)
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+
+        km.interrupt_kernel()
+        assert "Interrupt again" in _wait_for_stderr(kc, timeout=5)
+
+        km.interrupt_kernel()
+        reply = get_reply(kc, msg_id, TIMEOUT)
+    assert reply["content"]["ename"] == "ForcedInterrupt"
+
+
 COMM = """
 import time
 from comm import create_comm

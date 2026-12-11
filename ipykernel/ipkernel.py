@@ -11,7 +11,6 @@ import sys
 import threading
 import typing as t
 from contextlib import contextmanager
-from functools import partial
 
 import comm
 from IPython.core import release
@@ -343,12 +342,23 @@ class IPythonKernel(KernelBase):
         # off the main thread (subshells) this raises, which leaves the
         # escalator disarmed, and signals do not reach those threads anyway
         self.saved_sigint_handler = signal.signal(signal.SIGINT, handler)
-        self._interrupts.start()
+        if escalate:
+            self._interrupts.start()
 
     def post_handler_hook(self):
         """Restore the previous SIGINT handler."""
         self._interrupts.stop()
         signal.signal(signal.SIGINT, self.saved_sigint_handler)
+
+    def _runs_cell_code(self, frame) -> bool:
+        """Whether a frame was called, directly or not, by the code of a cell."""
+        assert self.shell is not None
+        run_code = getattr(self.shell.run_code, "__code__", None)
+        while frame is not None:
+            frame = frame.f_back
+            if frame is not None and frame.f_code is run_code:
+                return True
+        return False
 
     @contextmanager
     def _cancel_on_sigint(self, future):
@@ -357,34 +367,23 @@ class IPythonKernel(KernelBase):
         SIGINT raises in the event loop when running async code,
         but we want it to halt a coroutine.
 
-        Ideally, it would raise KeyboardInterrupt,
-        but this turns it into a CancelledError.
+        Code of the cell that blocks the event loop gets KeyboardInterrupt,
+        because a cancellation would wait for that code to end.
+        While the coroutine is suspended the future is cancelled instead,
+        which turns the interrupt into a CancelledError.
         At least it gets a decent traceback to the user.
         """
-        sigint_future: asyncio.Future[int] = asyncio.Future()
 
-        # whichever future finishes first,
-        # cancel the other one
-        def cancel_unless_done(f, _ignored):
-            if f.cancelled() or f.done():
-                return
-            f.cancel()
-
-        # when sigint finishes,
-        # abort the coroutine with CancelledError
-        sigint_future.add_done_callback(partial(cancel_unless_done, future))
-        # when the main future finishes,
-        # stop watching for SIGINT events
-        future.add_done_callback(partial(cancel_unless_done, sigint_future))
-
-        def handle_sigint(*args):
-            def set_sigint_result():
-                if sigint_future.cancelled() or sigint_future.done():
-                    return
-                sigint_future.set_result(1)
-
-            # use add_callback for thread safety
-            self.io_loop.add_callback(set_sigint_result)
+        def handle_sigint(signum, frame):
+            if self._runs_cell_code(frame):
+                self._interrupts.note_interrupt(frame)
+                raise KeyboardInterrupt
+            # cancel here, as asyncio.Runner does: a callback would wait for
+            # the tasks that are ready to run, and those may block as well.
+            # Every interrupt cancels again, because the coroutine may have
+            # caught the CancelledError of the one before
+            if not future.done():
+                future.cancel()
 
         # set the custom sigint handler during this context
         save_sigint = signal.signal(signal.SIGINT, handle_sigint)

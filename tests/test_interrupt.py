@@ -18,7 +18,7 @@ import pytest
 
 from ipykernel._interrupt import MESSAGE, ForcedInterrupt, InterruptEscalator
 
-from .utils import TIMEOUT, get_reply, new_kernel
+from .utils import TIMEOUT, assemble_output, get_reply, new_kernel
 
 pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 12), reason="escalation needs sys.monitoring"
@@ -363,6 +363,48 @@ trio.run(main)
         assert _wait_for_stream(kc, "stdout") == "cleaned up\n"
         reply = get_reply(kc, msg_id, TIMEOUT)
     assert reply["content"]["ename"] == "KeyboardInterrupt"
+
+
+def test_blocking_code_in_an_async_cell_is_interrupted():
+    code = """
+import time
+
+async def block():
+    print("started")
+    time.sleep(3)
+
+await block()
+"""
+    with new_kernel() as kc:
+        msg_id = kc.execute(code)
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+        kc.parent.interrupt_kernel()
+        reply = get_reply(kc, msg_id, TIMEOUT)
+    assert reply["content"]["status"] == "error"
+    assert reply["content"]["ename"] == "KeyboardInterrupt"
+    assert "ipykernel" not in "".join(reply["content"]["traceback"])
+
+
+def test_blocking_tasks_of_an_async_cell_are_interrupted():
+    code = """
+import asyncio
+import time
+
+async def block(i):
+    time.sleep(0.5)
+    print(i)
+
+print("started")
+await asyncio.gather(*[asyncio.create_task(block(i)) for i in range(6)])
+"""
+    with new_kernel() as kc:
+        msg_id = kc.execute(code)
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+        kc.parent.interrupt_kernel()
+        stdout, _ = assemble_output(kc.get_iopub_msg, parent_msg_id=msg_id, raise_error=False)
+        reply = get_reply(kc, msg_id, TIMEOUT)
+    assert reply["content"]["ename"] == "CancelledError"
+    assert "5" not in stdout
 
 
 COMM = """

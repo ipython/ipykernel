@@ -15,7 +15,18 @@ from contextlib import contextmanager
 import comm
 from IPython.core import release
 from IPython.utils.tokenutil import line_at_cursor, token_at_cursor
-from traitlets import Any, Bool, HasTraits, Instance, List, Type, default, observe, observe_compat
+from traitlets import (
+    Any,
+    Bool,
+    Float,
+    HasTraits,
+    Instance,
+    List,
+    Type,
+    default,
+    observe,
+    observe_compat,
+)
 from zmq.eventloop.zmqstream import ZMQStream
 
 from ._interrupt import InterruptEscalator
@@ -93,6 +104,16 @@ class IPythonKernel(KernelBase):
         the Stop button looking broken. When that happens the kernel says so and
         raises ``ForcedInterrupt`` if the user interrupts again shortly after.
         Needs Python 3.12.
+        """,
+    ).tag(config=True)
+
+    escalate_interrupts_within = Float(
+        5.0,
+        help="""Seconds in which a second interrupt is forced through.
+
+        The time starts when the kernel reports that the running code caught
+        an interrupt. A user or a connection that needs longer to send the
+        second interrupt can raise it.
         """,
     ).tag(config=True)
 
@@ -343,6 +364,7 @@ class IPythonKernel(KernelBase):
         # escalator disarmed, and signals do not reach those threads anyway
         self.saved_sigint_handler = signal.signal(signal.SIGINT, handler)
         if escalate:
+            self._interrupts.window = self.escalate_interrupts_within
             self._interrupts.start()
 
     def post_handler_hook(self):

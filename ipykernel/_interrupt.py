@@ -29,7 +29,7 @@ SETTLE = 0.5
 
 MESSAGE = (
     "The running code caught the interrupt and kept going. "
-    "Interrupt again within {window:.0f} seconds to force it to stop."
+    "Interrupt again within {window:g} seconds to force it to stop."
 )
 
 # get(): the import must not fail on an interpreter with other opcodes
@@ -160,7 +160,8 @@ class InterruptEscalator:
         #: code ignoring it
         self.sigint_handler = _DefaultIntHandler(self.note_interrupt)
         self._report = report
-        self._window = window
+        #: how long after the notice an interrupt is forced, in seconds
+        self.window = window
         self._settle = settle
         self._kernel_dirs = _kernel_dirs()
         self._thread_ident: int | None = None
@@ -229,7 +230,7 @@ class InterruptEscalator:
             self._types = (*self._types, arrives_as)
         offered = self._offered_at
         if offered is not None:
-            if time.monotonic() - offered <= self._window:
+            if time.monotonic() - offered <= self.window:
                 self._forcing = True
             else:
                 self._offered_at = None
@@ -367,7 +368,7 @@ class InterruptEscalator:
             return
         self._offered_at = time.monotonic()
         try:
-            self._report(MESSAGE.format(window=self._window))
+            self._report(MESSAGE.format(window=self.window))
         except Exception:  # noqa: S110
             pass
 

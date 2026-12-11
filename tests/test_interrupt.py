@@ -478,6 +478,14 @@ def test_forced_interrupt_of_a_comm_handler_leaves_the_kernel_idle():
         assert status["content"]["execution_state"] == "idle"
 
 
+def test_the_time_for_the_second_interrupt_is_configurable():
+    with new_kernel(["--IPythonKernel.escalate_interrupts_within=30"]) as kc:
+        kc.execute(CELL)
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+        kc.parent.interrupt_kernel()
+        assert "within 30 seconds" in _wait_for_stderr(kc)
+
+
 def test_forced_interrupt_end_to_end():
     with new_kernel() as kc:
         km = kc.parent

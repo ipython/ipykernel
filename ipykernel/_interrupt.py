@@ -96,7 +96,7 @@ def _kernel_dirs() -> tuple[str, ...]:
     # compared against co_filename as plain prefixes, so do not resolve
     # symlinks here: that would stop matching the paths the compiler recorded
     dirs = {str(Path(__file__).parent)}
-    for name in ("IPython", "asyncio", "anyio"):
+    for name in ("IPython", "asyncio"):
         module = sys.modules.get(name)
         path = getattr(module, "__file__", None)
         if path:

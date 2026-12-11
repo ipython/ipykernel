@@ -37,7 +37,7 @@ def swallow_forever(state):
 
 
 def swallow_until(state, deadline):
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not state.get("done"):
         try:
             time.sleep(0.005)
         except BaseException:
@@ -133,16 +133,20 @@ run_code = KERNEL["run_code"]
 
 
 @contextmanager
-def escalator(settle=SETTLE, window=WINDOW, report=None):
-    """Arm an escalator on the real SIGINT path, as pre_handler_hook does."""
+def escalator(settle=SETTLE, window=WINDOW, on_report=None):
+    """Arm an escalator on the real SIGINT path, as pre_handler_hook does.
+
+    A test acts on a notice through ``on_report``, in place of a fixed delay.
+    """
     reports: list[str] = []
-    esc = InterruptEscalator(report=report or reports.append, settle=settle, window=window)
 
-    def handler(signum, frame):
-        esc.note_interrupt()
-        signal.default_int_handler(signum, frame)
+    def report(message):
+        reports.append(message)
+        if on_report is not None:
+            on_report(message)
 
-    saved = signal.signal(signal.SIGINT, handler)
+    esc = InterruptEscalator(report=report, settle=settle, window=window)
+    saved = signal.signal(signal.SIGINT, esc.sigint_handler)
     esc.start()
     try:
         yield reports
@@ -162,16 +166,14 @@ def _interrupt_in(delay):
 @contextmanager
 def forced_interrupt():
     """Interrupt in 0.2 s, and again as soon as the notice is out."""
-    with escalator(report=lambda message: _thread.interrupt_main()):
+    with escalator(on_report=lambda message: _thread.interrupt_main()) as reports:
         _interrupt_in(0.2)
-        yield
+        yield reports
 
 
 def test_second_interrupt_forces_the_cell_to_stop():
     state = {"caught": 0}
-    with escalator() as reports:
-        _interrupt_in(0.2)
-        _interrupt_in(0.6)
+    with forced_interrupt() as reports:
         error = run_code(USER["swallow_forever"], state)
     assert reports == [MESSAGE.format(window=WINDOW)]
     assert isinstance(error, ForcedInterrupt)
@@ -223,9 +225,9 @@ def test_forced_interrupt_runs_finally():
 def test_one_interrupt_only_warns():
     """A single ignored interrupt is reported, and the code keeps running."""
     state = {"caught": 0}
-    with escalator() as reports:
+    with escalator(on_report=lambda message: state.update(done=True)) as reports:
         _interrupt_in(0.2)
-        USER["swallow_until"](state, time.monotonic() + 0.8)
+        USER["swallow_until"](state, time.monotonic() + 10)
     assert reports == [MESSAGE.format(window=WINDOW)]
     assert state["caught"] == 1
 
@@ -249,8 +251,8 @@ def test_an_honoured_interrupt_is_quiet():
 
 
 def test_a_request_that_ends_on_another_thread_leaves_the_escalator_armed():
-    reports: list[str] = []
-    esc = InterruptEscalator(report=reports.append, settle=SETTLE)
+    state = {"caught": 0}
+    esc = InterruptEscalator(report=lambda message: state.update(done=True), settle=SETTLE)
     saved = signal.signal(signal.SIGINT, esc.sigint_handler)
     esc.start()
     try:
@@ -259,11 +261,11 @@ def test_a_request_that_ends_on_another_thread_leaves_the_escalator_armed():
         subshell.start()
         subshell.join()
         _interrupt_in(0.2)
-        USER["swallow_until"]({"caught": 0}, time.monotonic() + 0.8)
+        USER["swallow_until"](state, time.monotonic() + 2)
     finally:
         esc.stop()
         signal.signal(signal.SIGINT, saved)
-    assert len(reports) == 1
+    assert state.get("done")
 
 
 def test_the_signal_handler_passes_for_the_default_one():
@@ -285,10 +287,17 @@ def test_a_catch_inside_the_kernel_is_quiet():
 def test_escalation_window_closes():
     """Once the window has passed, the next interrupt starts again from scratch."""
     state = {"caught": 0}
-    with escalator(window=0.4) as reports:
+    window = 0.4
+
+    def on_report(message):
+        if state["caught"] == 1:
+            _interrupt_in(window + 0.2)
+        else:
+            state["done"] = True
+
+    with escalator(window=window, on_report=on_report) as reports:
         _interrupt_in(0.2)
-        _interrupt_in(1.2)
-        USER["swallow_until"](state, time.monotonic() + 1.6)
+        USER["swallow_until"](state, time.monotonic() + 10)
     assert state["caught"] == 2
     assert len(reports) == 2
 
@@ -296,6 +305,7 @@ def test_escalation_window_closes():
 CELL = """
 import time
 swallowed = 0
+print("started")
 while True:
     try:
         time.sleep(0.05)
@@ -406,7 +416,7 @@ def test_forced_interrupt_end_to_end():
     with new_kernel() as kc:
         km = kc.parent
         msg_id = kc.execute(CELL)
-        time.sleep(1)  # let the loop get going
+        assert _wait_for_stream(kc, "stdout") == "started\n"
 
         km.interrupt_kernel()
         assert "Interrupt again" in _wait_for_stderr(kc)
@@ -417,6 +427,7 @@ def test_forced_interrupt_end_to_end():
         assert reply["content"]["ename"] == "ForcedInterrupt"
         assert "interrupt.py" not in "".join(reply["content"]["traceback"])
 
-        # the kernel survives, and only the first interrupt was swallowed
+        # the kernel survives, and the handler ran for both interrupts
         msg_id = kc.execute("print(swallowed)")
+        assert _wait_for_stream(kc, "stdout") == "2\n"
         get_reply(kc, msg_id, TIMEOUT)

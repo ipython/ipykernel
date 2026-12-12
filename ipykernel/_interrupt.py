@@ -75,10 +75,6 @@ def _line_of(code: CodeType, offset: int) -> int:
     return after[1] if after is not None else code.co_firstlineno
 
 
-def _location(code: CodeType, offset: int) -> str:
-    return f"{code.co_filename}, line {_line_of(code, offset)}, in {code.co_name}"
-
-
 class _Layout:
     """The exception table and the unconditional jumps of a code object."""
 
@@ -189,11 +185,14 @@ class InterruptEscalator:
         report: t.Callable[[str], t.Any],
         window: float = WINDOW,
         settle: float = SETTLE,
+        code_name: t.Callable[[str], tuple[str, str] | None] | None = None,
     ) -> None:
         #: SIGINT handler that raises KeyboardInterrupt, and watches for the
         #: code ignoring it
         self.sigint_handler = _DefaultIntHandler(self.note_interrupt)
         self._report = report
+        # IPython's format_code_name: ("Cell", "In[3]") for the file name of a cell
+        self._code_name = code_name
         #: how long after the notice an interrupt is forced, in seconds
         self.window = window
         self._settle = settle
@@ -208,6 +207,8 @@ class InterruptEscalator:
         self._timer: threading.Timer | None = None
         # where an interrupt was raised, until its traceback is cut there
         self._raised_in: FrameType | None = None
+        # the line that ran when the forced interrupt arrived
+        self._arrived: tuple[CodeType, int] | None = None
         # the handler that is followed to see whether it swallows
         self._code: CodeType | None = None
         self._bytecode = b""
@@ -270,6 +271,8 @@ class InterruptEscalator:
         offered = self._offered_at
         if offered is not None:
             if time.monotonic() - offered <= self.window:
+                if not self._forcing:
+                    self._arrived = self._arrival(frame)
                 self._forcing = True
             else:
                 self._offered_at = None
@@ -326,10 +329,9 @@ class InterruptEscalator:
         if self._swallowed:
             if self._runs_cleanup(code, offset):
                 return
-            handler = self._handler
+            msg = self._message(code, _line_of(code, self._handler))
             self._raised_in = self._frame
             self._unfollow()
-            msg = f"interrupt was caught and ignored at {_location(code, handler)}"
             raise ForcedInterrupt(msg)
         op = self._bytecode[offset]
         if op == _PUSH_EXC_INFO:
@@ -417,6 +419,46 @@ class InterruptEscalator:
             mon.free_tool_id(TOOL_ID)
             self._claimed = False
 
+    # -- places in the code -----------------------------------------------
+
+    def _cell_of(self, code: CodeType) -> str | None:
+        """Name the cell that holds ``code``, such as ``Cell In[3]``."""
+        name = self._code_name(code.co_filename) if self._code_name is not None else None
+        return " ".join(name) if name is not None else None
+
+    def _place(self, code: CodeType, line: int) -> str:
+        """Name a line as IPython's tracebacks name a line of a cell: ``Cell In[3], line 5``."""
+        place = f"{self._cell_of(code) or code.co_filename}, line {line}"
+        if code.co_name != "<module>":
+            place += f", in {code.co_qualname}()"
+        return place
+
+    def _message(self, code: CodeType, line: int) -> str:
+        """Say where the interrupt arrived, and where the ``except`` that ignored it is."""
+        caught_at = self._place(code, line)
+        if self._arrived is None:
+            return f"interrupt was caught and ignored at {caught_at}"
+        arrived_code, arrived_line = self._arrived
+        if arrived_code is code:
+            # the same cell and function: the line is enough
+            caught_at = f"line {line}"
+        arrived_at = self._place(arrived_code, arrived_line)
+        return f"interrupt at {arrived_at} was caught and ignored at {caught_at}"
+
+    def _arrival(self, frame: FrameType | None) -> tuple[CodeType, int] | None:
+        """Find the line that ran when the interrupt arrived.
+
+        The line of the innermost cell is the one the user wrote, even when the
+        interrupt arrived in a library that the cell called.
+        """
+        innermost = frame
+        while frame is not None and self._cell_of(frame.f_code) is None:
+            frame = frame.f_back
+        frame = frame or innermost
+        if frame is None or frame.f_lineno is None:
+            return None
+        return frame.f_code, frame.f_lineno
+
     # -- timers -----------------------------------------------------------
 
     def _start_timer(self, delay: float, target: t.Callable[[], None]) -> None:
@@ -448,5 +490,6 @@ class InterruptEscalator:
         self._offered_at = None
         self._forcing = False
         self._raised_in = None
+        self._arrived = None
         self._types = _TYPES
         self._replacement = None

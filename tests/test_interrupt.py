@@ -610,3 +610,43 @@ def test_forced_interrupt_end_to_end():
         msg_id = kc.execute("print(swallowed)")
         assert _wait_for_stream(kc, "stdout") == "2\n"
         get_reply(kc, msg_id, TIMEOUT)
+
+
+WAIT_FOR_DATA = """\
+import time
+
+def wait_for_data():
+    time.sleep(0.05)
+
+print("started")
+while True:
+    try:
+        wait_for_data()
+    except BaseException:
+        pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (
+            WAIT_FOR_DATA,
+            "interrupt at {cell}, line 4, in wait_for_data() was caught and ignored at {cell}, line 10",
+        ),
+        (CELL, "interrupt at {cell}, line 6 was caught and ignored at line 7"),
+    ],
+)
+def test_forced_interrupt_names_the_lines_of_the_cell(code, message):
+    with new_kernel() as kc:
+        km = kc.parent
+        msg_id = kc.execute(code)
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+
+        km.interrupt_kernel()
+        assert "Interrupt again" in _wait_for_stderr(kc)
+
+        km.interrupt_kernel()
+        reply = get_reply(kc, msg_id, TIMEOUT)
+    cell = f"Cell In[{reply['content']['execution_count']}]"
+    assert reply["content"]["evalue"] == message.format(cell=cell)

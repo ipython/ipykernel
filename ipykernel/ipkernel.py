@@ -188,7 +188,11 @@ class IPythonKernel(KernelBase):
         self.shell.display_pub.session = self.session  # type:ignore[attr-defined]
         self.shell.display_pub.pub_socket = self.iopub_socket  # type:ignore[attr-defined]
 
-        self._interrupts = InterruptEscalator(report=self._report_ignored_interrupt)
+        self._interrupts = InterruptEscalator(
+            report=self._report_ignored_interrupt,
+            # added in IPython 8.7
+            code_name=getattr(self.shell.compile, "format_code_name", None),
+        )
 
         self.comm_manager = comm.get_comm_manager()
 

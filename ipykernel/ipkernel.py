@@ -11,14 +11,25 @@ import sys
 import threading
 import typing as t
 from contextlib import contextmanager
-from functools import partial
 
 import comm
 from IPython.core import release
 from IPython.utils.tokenutil import line_at_cursor, token_at_cursor
-from traitlets import Any, Bool, HasTraits, Instance, List, Type, default, observe, observe_compat
+from traitlets import (
+    Any,
+    Bool,
+    Float,
+    HasTraits,
+    Instance,
+    List,
+    Type,
+    default,
+    observe,
+    observe_compat,
+)
 from zmq.eventloop.zmqstream import ZMQStream
 
+from ._interrupt import InterruptEscalator
 from .comm.comm import BaseComm
 from .comm.manager import CommManager
 from .compiler import XCachingCompiler
@@ -83,6 +94,27 @@ class IPythonKernel(KernelBase):
     use_experimental_completions = Bool(
         True,
         help="Set this flag to False to deactivate the use of experimental IPython completion APIs.",
+    ).tag(config=True)
+
+    escalate_interrupts = Bool(
+        True,
+        help="""Force a second interrupt through code that caught the first one.
+
+        A KeyboardInterrupt can be swallowed by a bare ``except``, which leaves
+        the Stop button looking broken. When that happens the kernel says so and
+        raises ``ForcedInterrupt`` if the user interrupts again shortly after.
+        Needs Python 3.12.
+        """,
+    ).tag(config=True)
+
+    escalate_interrupts_within = Float(
+        5.0,
+        help="""Seconds in which a second interrupt is forced through.
+
+        The time starts when the kernel reports that the running code caught
+        an interrupt. A user or a connection that needs longer to send the
+        second interrupt can raise it.
+        """,
     ).tag(config=True)
 
     debugpy_stream = Instance(ZMQStream, allow_none=True)
@@ -155,6 +187,12 @@ class IPythonKernel(KernelBase):
         self.shell.displayhook.topic = self._topic("execute_result")  # type:ignore[attr-defined]
         self.shell.display_pub.session = self.session  # type:ignore[attr-defined]
         self.shell.display_pub.pub_socket = self.iopub_socket  # type:ignore[attr-defined]
+
+        self._interrupts = InterruptEscalator(
+            report=self._report_ignored_interrupt,
+            # added in IPython 8.7
+            code_name=getattr(self.shell.compile, "format_code_name", None),
+        )
 
         self.comm_manager = comm.get_comm_manager()
 
@@ -318,6 +356,36 @@ class IPythonKernel(KernelBase):
         # execution counter.
         pass
 
+    def _report_ignored_interrupt(self, message: str) -> None:
+        """Tell the user that the running code is ignoring interrupts."""
+        print(message, file=sys.stderr)
+
+    def pre_handler_hook(self):
+        """Install the SIGINT handler for the duration of a message handler."""
+        escalate = self.escalate_interrupts and self._interrupts.available
+        handler = self._interrupts.sigint_handler if escalate else signal.default_int_handler
+        # off the main thread (subshells) this raises, which leaves the
+        # escalator disarmed, and signals do not reach those threads anyway
+        self.saved_sigint_handler = signal.signal(signal.SIGINT, handler)
+        if escalate:
+            self._interrupts.window = self.escalate_interrupts_within
+            self._interrupts.start()
+
+    def post_handler_hook(self):
+        """Restore the previous SIGINT handler."""
+        self._interrupts.stop()
+        signal.signal(signal.SIGINT, self.saved_sigint_handler)
+
+    def _runs_cell_code(self, frame) -> bool:
+        """Whether a frame was called, directly or not, by the code of a cell."""
+        assert self.shell is not None
+        run_code = getattr(self.shell.run_code, "__code__", None)
+        while frame is not None:
+            frame = frame.f_back
+            if frame is not None and frame.f_code is run_code:
+                return True
+        return False
+
     @contextmanager
     def _cancel_on_sigint(self, future):
         """ContextManager for capturing SIGINT and cancelling a future
@@ -325,34 +393,24 @@ class IPythonKernel(KernelBase):
         SIGINT raises in the event loop when running async code,
         but we want it to halt a coroutine.
 
-        Ideally, it would raise KeyboardInterrupt,
-        but this turns it into a CancelledError.
+        Code of the cell that blocks the event loop gets KeyboardInterrupt,
+        because a cancellation would wait for that code to end.
+        While the coroutine is suspended the future is cancelled instead,
+        which turns the interrupt into a CancelledError.
         At least it gets a decent traceback to the user.
         """
-        sigint_future: asyncio.Future[int] = asyncio.Future()
 
-        # whichever future finishes first,
-        # cancel the other one
-        def cancel_unless_done(f, _ignored):
-            if f.cancelled() or f.done():
-                return
-            f.cancel()
-
-        # when sigint finishes,
-        # abort the coroutine with CancelledError
-        sigint_future.add_done_callback(partial(cancel_unless_done, future))
-        # when the main future finishes,
-        # stop watching for SIGINT events
-        future.add_done_callback(partial(cancel_unless_done, sigint_future))
-
-        def handle_sigint(*args):
-            def set_sigint_result():
-                if sigint_future.cancelled() or sigint_future.done():
-                    return
-                sigint_future.set_result(1)
-
-            # use add_callback for thread safety
-            self.io_loop.add_callback(set_sigint_result)
+        def handle_sigint(signum, frame):
+            if self._runs_cell_code(frame):
+                self._interrupts.note_interrupt(frame)
+                raise KeyboardInterrupt
+            self._interrupts.note_interrupt(arrives_as=asyncio.CancelledError)
+            # cancel here, as asyncio.Runner does: a callback would wait for
+            # the tasks that are ready to run, and those may block as well.
+            # Every interrupt cancels again, because the coroutine may have
+            # caught the CancelledError of the one before
+            if not future.done():
+                future.cancel()
 
         # set the custom sigint handler during this context
         save_sigint = signal.signal(signal.SIGINT, handle_sigint)

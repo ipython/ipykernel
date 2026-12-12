@@ -51,7 +51,9 @@ class IOPubThread:
     whose IO is always run in a thread.
     """
 
-    def __init__(self, socket, pipe=False, session=False):
+    def __init__(
+        self, socket, pipe=False, session=False, *, curve_publickey=None, curve_secretkey=None
+    ):
         """Create IOPub thread
 
         Parameters
@@ -61,9 +63,18 @@ class IOPubThread:
         pipe : bool
             Whether this process should listen for IOPub messages
             piped from subprocesses.
+        curve_publickey : bytes, optional
+            CurveZMQ public key (Z85). When provided together with
+            *curve_secretkey*, the subprocess pipe will operate as a
+            CurveZMQ server so that only authenticated children can
+            connect. ``None`` (default) keeps the plain pipe.
+        curve_secretkey : bytes, optional
+            CurveZMQ secret key (Z85, paired with *curve_publickey*).
         """
         self.socket = socket
         self.session = session
+        self._curve_publickey = curve_publickey
+        self._curve_secretkey = curve_secretkey
         self._stopped = False
         self.background_socket = BackgroundSocket(self)
         self._master_pid = os.getpid()
@@ -254,6 +265,10 @@ class IOPubThread:
 
         pipe_in = ctx.socket(zmq.PULL)
         pipe_in.linger = 0
+        if self._curve_secretkey is not None:
+            pipe_in.curve_secretkey = self._curve_secretkey
+            pipe_in.curve_publickey = self._curve_publickey
+            pipe_in.curve_server = True
 
         try:
             self._pipe_port = pipe_in.bind_to_random_port("tcp://127.0.0.1")
@@ -283,6 +298,10 @@ class IOPubThread:
         ctx = zmq.Context()
         pipe_out = ctx.socket(zmq.PUSH)
         pipe_out.linger = 3000  # 3s timeout for pipe_out sends before discarding the message
+        if self._curve_secretkey is not None:
+            pipe_out.curve_serverkey = self._curve_publickey
+            pipe_out.curve_secretkey = self._curve_secretkey
+            pipe_out.curve_publickey = self._curve_publickey
         pipe_out.connect("tcp://127.0.0.1:%i" % self._pipe_port)
         return ctx, pipe_out
 

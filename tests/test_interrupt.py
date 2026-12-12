@@ -98,6 +98,55 @@ def swallow_with_finally(state):
             state["caught"] += 1
 
 
+def continue_in_a_context(state, context):
+    while True:
+        with context:
+            try:
+                time.sleep(0.005)
+            except BaseException:
+                state["caught"] += 1
+                continue
+
+
+def break_in_a_context(state, context):
+    while True:
+        while True:
+            with context:
+                try:
+                    time.sleep(0.005)
+                except BaseException:
+                    state["caught"] += 1
+                    break
+
+
+def return_in_a_context(state, context):
+    def wait():
+        with context:
+            try:
+                time.sleep(0.005)
+            except BaseException:
+                state["caught"] += 1
+                return
+
+    while True:
+        wait()
+
+
+def continue_in_a_try_with_finally(state, context):
+    while True:
+        try:
+            try:
+                state["entered"] += 1
+                time.sleep(0.005)
+            except BaseException:
+                state["caught"] += 1
+                continue
+        finally:
+            with context:
+                state["closing"] = True
+            state["left"] += 1
+
+
 def swallow_converted(state, deadline):
     while time.monotonic() < deadline:
         try:
@@ -218,6 +267,25 @@ def test_forced_interrupt_runs_finally():
     state = {"caught": 0, "entered": 0, "left": 0}
     with forced_interrupt():
         error = run_code(USER["swallow_with_finally"], state)
+    assert isinstance(error, ForcedInterrupt)
+    assert state["left"] == state["entered"]
+
+
+@pytest.mark.parametrize(
+    "function", ["continue_in_a_context", "break_in_a_context", "return_in_a_context"]
+)
+def test_forced_interrupt_exits_a_context_that_the_handler_jumps_out_of(function):
+    lock = threading.Lock()
+    with forced_interrupt():
+        error = run_code(USER[function], {"caught": 0}, lock)
+    assert isinstance(error, ForcedInterrupt)
+    assert not lock.locked()
+
+
+def test_forced_interrupt_runs_a_finally_that_the_handler_jumps_out_of():
+    state = {"caught": 0, "entered": 0, "left": 0}
+    with forced_interrupt():
+        error = run_code(USER["continue_in_a_try_with_finally"], state, threading.Lock())
     assert isinstance(error, ForcedInterrupt)
     assert state["left"] == state["entered"]
 
@@ -429,6 +497,43 @@ while True:
         km.interrupt_kernel()
         reply = get_reply(kc, msg_id, TIMEOUT)
     assert reply["content"]["ename"] == "ForcedInterrupt"
+
+
+ASYNC_FINALLY = """
+import asyncio
+
+entered = left = 0
+print("started")
+while True:
+    entered += 1
+    try:
+        try:
+            await asyncio.sleep(0.05)
+        except BaseException:
+            continue
+    finally:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        left += 1
+"""
+
+
+def test_forced_interrupt_of_an_async_cell_runs_a_finally_that_awaits():
+    with new_kernel() as kc:
+        km = kc.parent
+        msg_id = kc.execute(ASYNC_FINALLY)
+        assert _wait_for_stream(kc, "stdout") == "started\n"
+
+        km.interrupt_kernel()
+        assert "Interrupt again" in _wait_for_stderr(kc, timeout=5)
+
+        km.interrupt_kernel()
+        reply = get_reply(kc, msg_id, TIMEOUT)
+        assert reply["content"]["ename"] == "ForcedInterrupt"
+
+        msg_id = kc.execute("print(entered - left)")
+        assert _wait_for_stream(kc, "stdout") == "0\n"
+        get_reply(kc, msg_id, TIMEOUT)
 
 
 COMM = """

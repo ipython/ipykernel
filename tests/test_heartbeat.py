@@ -59,3 +59,38 @@ def test_port_bind_failure_gives_up_retries():
         with pytest.raises(zmq.ZMQError):
             heart._bind_socket()
         assert mock_try_bind.call_count == 100
+
+
+def _uncaught(monkeypatch):
+    """Collect exceptions that escape a thread."""
+    errors = []
+    monkeypatch.setattr("threading.excepthook", lambda args: errors.append(args.exc_value))
+    return errors
+
+
+def test_context_terminated_before_start(monkeypatch):
+    # e.g. the kernel closing right after it started the heartbeat
+    errors = _uncaught(monkeypatch)
+    hb = Heartbeat(zmq.Context(), ("tcp", "127.0.0.1", 0))
+    hb.context.term()
+    hb.start()
+    hb.join(5)
+    assert not hb.is_alive()
+    assert errors == []
+
+
+def test_context_terminated_while_binding(monkeypatch):
+    errors = _uncaught(monkeypatch)
+    hb = Heartbeat(zmq.Context(), ("tcp", "127.0.0.1", 0))
+
+    def bind_after_close():
+        # the context is terminated between making the socket and binding it
+        raise zmq.ContextTerminated(zmq.ETERM)
+
+    with patch.object(hb, "_bind_socket", bind_after_close):
+        hb.start()
+        hb.join(5)
+    assert not hb.is_alive()
+    assert errors == []
+    assert hb.socket.closed
+    hb.context.term()

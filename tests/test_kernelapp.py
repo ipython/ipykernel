@@ -55,7 +55,7 @@ def test_blackhole():
     app.init_blackhole()
 
 
-def test_start_app():
+def test_start_app(new_event_loop):
     app = IPKernelApp()
     app.kernel = MockKernel()
 

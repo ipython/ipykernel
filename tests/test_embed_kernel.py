@@ -16,6 +16,7 @@ from jupyter_client.blocking.client import BlockingKernelClient
 from jupyter_core import paths
 
 from ipykernel.embed import IPKernelApp, embed_kernel  # type:ignore[attr-defined]
+from ipykernel.zmqshell import ZMQInteractiveShell
 
 SETUP_TIMEOUT = 60
 TIMEOUT = 15
@@ -197,7 +198,7 @@ def test_embed_kernel_reentrant():
             time.sleep(0.2)
 
 
-def test_embed_kernel_func():
+def test_embed_kernel_func(new_event_loop):
     from types import ModuleType
 
     module = ModuleType("test")
@@ -211,4 +212,11 @@ def test_embed_kernel_func():
     thread = threading.Thread(target=trigger_stop)
     thread.start()
 
-    embed_kernel(module, outstream_class=None)
+    try:
+        embed_kernel(module, outstream_class=None)
+    finally:
+        thread.join()
+        # the embedded kernel's shell is a singleton. Left behind, it breaks
+        # later tests that create an in-process shell (MultipleInstanceError)
+        IPKernelApp.clear_instance()
+        ZMQInteractiveShell.clear_instance()

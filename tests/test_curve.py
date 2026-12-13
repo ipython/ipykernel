@@ -194,6 +194,77 @@ def test_curve_debug_shell_socket_can_communicate(curve_enabled_kernel_app):
     )
 
 
+def test_curve_iopub_pipe_is_curve_server(curve_enabled_kernel_app):
+    """With Curve enabled, the subprocess IOPub pipe must use CurveZMQ.
+
+    The pipe-in PULL socket should be a CURVE server and the forked-child
+    pipe-out PUSH socket should be configured as a CURVE client for it,
+    so subprocess output is encrypted like the five main channels.
+    """
+    app, _connection_file_path = curve_enabled_kernel_app
+    app.init_sockets()
+
+    pipe_socket = app.iopub_thread._pipe_in.socket
+    assert pipe_socket.curve_server, "IOPub pipe_in socket missing curve_server"
+
+    # Key material is write-only in pyzmq, so the client side is
+    # verified behaviourally by the keyed pipe-out delivery in
+    # test_curve_iopub_pipe_rejects_unauthenticated_messages below.
+    ctx, pipe_out = app.iopub_thread._setup_pipe_out()
+    try:
+        assert not pipe_out.curve_server
+    finally:
+        pipe_out.close(linger=0)
+        ctx.term()
+
+
+def test_curve_iopub_pipe_rejects_unauthenticated_messages(curve_enabled_kernel_app):
+    """A plain PUSH socket must not be able to deliver pipe messages.
+
+    Before the fix the pipe was a plain TCP socket authenticated only by
+    the (plaintext) pipe uuid, so this probe was delivered even on a
+    CurveZMQ kernel. The keyed child pipe (``_setup_pipe_out``) must
+    still be able to deliver.
+    """
+    app, _connection_file_path = curve_enabled_kernel_app
+    app.init_sockets()
+    iopub_thread = app.iopub_thread
+    # Stop the ZMQStream from consuming messages so we can poll the raw
+    # socket deterministically, like the shell-socket tests above.
+    iopub_thread._pipe_in.stop_on_recv()
+    pipe_socket = iopub_thread._pipe_in.socket
+    endpoint = f"tcp://127.0.0.1:{iopub_thread._pipe_port}"
+
+    ctx = zmq.Context()
+    unauth = ctx.socket(zmq.PUSH)
+    unauth.linger = 0
+    try:
+        unauth.connect(endpoint)
+        unauth.send_multipart([iopub_thread._pipe_uuid, b"probe"], flags=zmq.NOBLOCK)
+
+        poller = zmq.Poller()
+        poller.register(pipe_socket, zmq.POLLIN)
+        events = dict(poller.poll(timeout=300))
+        assert pipe_socket not in events, (
+            "Unauthenticated pipe message reached IOPubThread - "
+            "the subprocess pipe should use CurveZMQ"
+        )
+
+        # The keyed child pipe can still deliver.
+        pipe_ctx, pipe_out = iopub_thread._setup_pipe_out()
+        try:
+            pipe_out.send_multipart([iopub_thread._pipe_uuid, b"probe"])
+            events = dict(poller.poll(timeout=2000))
+            assert pipe_socket in events, "Keyed pipe-out message was not received by pipe_in"
+            assert pipe_socket.recv_multipart() == [iopub_thread._pipe_uuid, b"probe"]
+        finally:
+            pipe_out.close(linger=0)
+            pipe_ctx.term()
+    finally:
+        unauth.close(linger=0)
+        ctx.term()
+
+
 def _make_app(tmp_path, *, enable_curve=False, **kwargs):
     """Return a minimal IPKernelApp rooted in temporary directory *tmp_path*."""
     connection_file_path = str(tmp_path / "kernel.json")

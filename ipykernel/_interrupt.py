@@ -4,6 +4,7 @@
 # Distributed under the terms of the Modified BSD License.
 from __future__ import annotations
 
+import contextvars
 import dis
 import enum
 import signal
@@ -282,7 +283,9 @@ class InterruptEscalator:
             self._follow(code, offset, sys._getframe(1))
         elif self._phase is _Phase.ARMED:
             self._phase = _Phase.CAUGHT
-            self._timer = threading.Timer(self._settle, self._send_notice)
+            # the report runs with the context variables of the request, such as its parent message
+            notice = contextvars.copy_context().run
+            self._timer = threading.Timer(self._settle, notice, (self._send_notice,))
             self._timer.daemon = True
             self._timer.start()
 

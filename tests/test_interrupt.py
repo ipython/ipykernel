@@ -19,6 +19,7 @@ import pytest
 
 from ipykernel._interrupt import MESSAGE, ForcedInterrupt, InterruptEscalator
 
+from .test_subshells import create_subshell_helper, execute_request
 from .utils import TIMEOUT, get_reply, new_kernel, wait_for_stream
 
 pytestmark = pytest.mark.skipif(
@@ -533,6 +534,18 @@ def test_forced_interrupt_end_to_end():
         msg_id = kc.execute("print(swallowed)")
         assert wait_for_stream(kc, "stdout") == "2\n"
         get_reply(kc, msg_id, TIMEOUT)
+
+
+def test_the_notice_goes_to_the_interrupted_cell():
+    with new_kernel() as kc:
+        msg_id = kc.execute(CELL)
+        assert wait_for_stream(kc, "stdout") == "started\n"
+        # the latest request is now one of a subshell
+        subshell_id = create_subshell_helper(kc)["subshell_id"]
+        get_reply(kc, execute_request(kc, "pass", subshell_id)["header"]["msg_id"], TIMEOUT)
+        kc.parent.interrupt_kernel()
+        notice = _wait_for_iopub(kc, "stream")
+        assert notice["parent_header"]["msg_id"] == msg_id
 
 
 WAIT_FOR_DATA = """\

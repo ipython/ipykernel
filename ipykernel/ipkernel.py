@@ -182,7 +182,7 @@ class IPythonKernel(KernelBase):
         self.shell.display_pub.pub_socket = self.iopub_socket  # type:ignore[attr-defined]
 
         self._interrupts = InterruptEscalator(
-            report=lambda message: print(message, file=sys.stderr),
+            report=self._report_ignored_interrupt,
             # added in IPython 8.7
             code_name=getattr(self.shell.compile, "format_code_name", None),
         )
@@ -363,6 +363,12 @@ class IPythonKernel(KernelBase):
         """Restore the previous SIGINT handler."""
         self._interrupts.stop()
         signal.signal(signal.SIGINT, self.saved_sigint_handler)
+
+    def _report_ignored_interrupt(self, message: str) -> None:
+        # runs on a timer thread, whose output would go to the latest request of any subshell
+        assert self.shell is not None
+        self.shell.set_thread_parent(self.get_parent("shell"))
+        print(message, file=sys.stderr)
 
     def _runs_cell_code(self, frame) -> bool:
         """Whether a frame was called, directly or not, by the code of a cell."""

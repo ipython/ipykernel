@@ -111,7 +111,9 @@ await asyncio.gather(*[asyncio.create_task(block(i)) for i in range(6)])
     msg_id = KC.execute(code)
     assert wait_for_stream(KC, "stdout") == "started\n"
     KM.interrupt_kernel()
-    stdout, _ = assemble_output(KC.get_iopub_msg, parent_msg_id=msg_id, raise_error=False)
+    stdout, _ = assemble_output(
+        KC.get_iopub_msg, timeout=TIMEOUT, parent_msg_id=msg_id, raise_error=False
+    )
     reply = get_reply(KC, msg_id, TIMEOUT)
     assert reply["content"]["ename"] == "CancelledError"
     assert "5" not in stdout

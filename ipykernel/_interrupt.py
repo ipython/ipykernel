@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dis
+import enum
 import signal
 import sys
 import threading
@@ -134,6 +135,19 @@ def _kernel_dirs() -> tuple[str, ...]:
 _TYPES: tuple[type[BaseException], ...] = (KeyboardInterrupt, ForcedInterrupt)
 
 
+class _Phase(enum.Enum):
+    """Where a message handler is between the first interrupt and a forced one."""
+
+    #: waiting for the user's code to catch an interrupt
+    ARMED = enum.auto()
+    #: the user's code caught an interrupt, and the notice goes out after ``settle`` seconds
+    CAUGHT = enum.auto()
+    #: the notice is out, and an interrupt within ``window`` seconds is forced through
+    NOTICE_SENT = enum.auto()
+    #: each handler that swallows the interrupt is followed, and the interrupt raised after it
+    FORCING = enum.auto()
+
+
 class _DefaultIntHandler:
     """What :func:`signal.default_int_handler` does, after a call to ``note``.
 
@@ -202,8 +216,8 @@ class InterruptEscalator:
         self._types: tuple[type[BaseException], ...] = _TYPES
         self._claimed = False
         self._watching = False
-        self._offered_at: float | None = None
-        self._forcing = False
+        self._phase = _Phase.ARMED
+        self._notice_sent_at = 0.0
         self._timer: threading.Timer | None = None
         # where an interrupt was raised, until its traceback is cut there
         self._raised_in: FrameType | None = None
@@ -268,14 +282,13 @@ class InterruptEscalator:
         self._raised_in = frame
         if arrives_as is not None and arrives_as not in self._types:
             self._types = (*self._types, arrives_as)
-        offered = self._offered_at
-        if offered is not None:
-            if time.monotonic() - offered <= self.window:
-                if not self._forcing:
-                    self._arrived = self._arrival(frame)
-                self._forcing = True
+        if self._phase is _Phase.NOTICE_SENT:
+            if time.monotonic() - self._notice_sent_at <= self.window:
+                self._arrived = self._arrival(frame)
+                self._phase = _Phase.FORCING
             else:
-                self._offered_at = None
+                # too late to force it: the next catch sends a new notice
+                self._phase = _Phase.ARMED
         self._watch(True)
 
     # -- sys.monitoring ---------------------------------------------------
@@ -286,7 +299,7 @@ class InterruptEscalator:
         if self._frame is not None and sys._getframe(1) is self._frame:
             self._handled = exception
         if not isinstance(exception, self._types) and exception is not self._replacement:
-            if self._offered_at is not None and not self._forcing:
+            if self._phase is _Phase.NOTICE_SENT:
                 # no interrupt is on its way between the notice and the next one
                 self._watch(False)
             return
@@ -296,10 +309,11 @@ class InterruptEscalator:
         if code.co_filename.startswith(self._kernel_dirs):
             # the kernel or IPython caught it, which means it worked
             return
-        if self._forcing:
+        if self._phase is _Phase.FORCING:
             self._follow(code, offset, sys._getframe(1))
-        elif self._offered_at is None and self._timer is None:
-            self._start_timer(self._settle, self._offer)
+        elif self._phase is _Phase.ARMED:
+            self._phase = _Phase.CAUGHT
+            self._start_timer(self._settle, self._send_notice)
 
     def _follow(self, code: CodeType, offset: int, frame: FrameType) -> None:
         """Watch the handler at ``offset`` of ``frame`` until it ends."""
@@ -472,13 +486,14 @@ class InterruptEscalator:
         if timer is not None:
             timer.cancel()
 
-    def _offer(self) -> None:
+    def _send_notice(self) -> None:
         """Tell the user a second interrupt will be forced through."""
         self._timer = None
-        if self._thread_ident is None:
+        if self._phase is not _Phase.CAUGHT:
             # the handler finished: the interrupt did its job after all
             return
-        self._offered_at = time.monotonic()
+        self._notice_sent_at = time.monotonic()
+        self._phase = _Phase.NOTICE_SENT
         try:
             self._report(MESSAGE.format(window=self.window))
         except Exception:  # noqa: S110
@@ -487,8 +502,7 @@ class InterruptEscalator:
     def _reset(self) -> None:
         self._cancel_timer()
         self._release()
-        self._offered_at = None
-        self._forcing = False
+        self._phase = _Phase.ARMED
         self._raised_in = None
         self._arrived = None
         self._types = _TYPES

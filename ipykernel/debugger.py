@@ -371,6 +371,8 @@ class Debugger:
         self.static_debug_handlers = {}
         for msg_type in Debugger.static_debug_msg_types:
             self.static_debug_handlers[msg_type] = getattr(self, msg_type)
+        # "continue" is a Python keyword, so its handler cannot be looked up by name.
+        self.started_debug_handlers["continue"] = self.continue_
 
         self.breakpoint_list = {}
         self.stopped_threads = set()
@@ -396,7 +398,7 @@ class Debugger:
             if msg["body"]["allThreadsContinued"]:
                 self.stopped_threads = set()
             else:
-                self.stopped_threads.remove(msg["body"]["threadId"])
+                self.stopped_threads.discard(msg["body"]["threadId"])
             self.event_callback(msg)
         else:
             self.event_callback(msg)
@@ -532,6 +534,28 @@ class Debugger:
             reply["message"] = "source unavailable"
             reply["body"] = {}
 
+        return reply
+
+    async def continue_(self, message):
+        """Handle a continue request."""
+        if not self.stopped_threads:
+            # debugpy only replies to a continue request once a thread resumes, so
+            # forwarding it while nothing is paused would block the control channel.
+            return {
+                "seq": message["seq"],
+                "type": "response",
+                "request_seq": message["seq"],
+                "success": True,
+                "command": message["command"],
+                "body": {"allThreadsContinued": True},
+            }
+
+        reply = await self._forward_message(message)
+        if reply.get("success"):
+            if reply.get("body", {}).get("allThreadsContinued", True):
+                self.stopped_threads = set()
+            else:
+                self.stopped_threads.discard(message["arguments"].get("threadId"))
         return reply
 
     async def stackTrace(self, message):

@@ -221,6 +221,61 @@ f(2, 3)"""
     assert msg["content"]["body"]["reason"] == "breakpoint"
 
 
+def test_continue_when_not_stopped(kernel_with_debug):
+    # Issue https://github.com/ipython/ipykernel/issues/1255
+    # debugpy only replies to a continue request once a thread resumes, so a
+    # continue sent while nothing is paused must not block the control channel.
+    code = """def f(a, b):
+    c = a + b
+    return c
+
+f(2, 3)"""
+
+    r = wait_for_debug_request(kernel_with_debug, "dumpCell", {"code": code})
+    if not debugpy:
+        assert r == {}
+        return
+    source = r["body"]["sourcePath"]
+
+    wait_for_debug_request(
+        kernel_with_debug,
+        "setBreakpoints",
+        {
+            "breakpoints": [{"line": 2}],
+            "source": {"path": source},
+            "sourceModified": False,
+        },
+    )
+    wait_for_debug_request(kernel_with_debug, "debugInfo")
+    wait_for_debug_request(kernel_with_debug, "configurationDone")
+    kernel_with_debug.execute(code)
+
+    msg: dict = {"msg_type": "", "content": {}}
+    while msg.get("msg_type") != "debug_event" or msg["content"].get("event") != "stopped":
+        msg = kernel_with_debug.get_iopub_msg(timeout=TIMEOUT)
+    thread_id = msg["content"]["body"]["threadId"]
+
+    # A second continue, e.g. from a double click, arrives after the thread has resumed.
+    msgs = [
+        prepare_debug_request(kernel_with_debug, "continue", {"threadId": thread_id})
+        for _ in range(2)
+    ]
+    for msg in msgs:
+        kernel_with_debug.control_channel.send(msg)
+    replies = get_replies(
+        kernel_with_debug, [msg["msg_id"] for msg in msgs], timeout=10, channel="control"
+    )
+    for reply in replies:
+        assert reply["content"]["success"]
+        assert reply["content"]["command"] == "continue"
+
+    reply = wait_for_debug_request(kernel_with_debug, "debugInfo")
+    assert reply["body"]["stoppedThreads"] == []
+
+    reply = kernel_with_debug.execute_interactive("1 + 1", timeout=10)
+    assert reply["content"]["status"] == "ok"
+
+
 def test_breakpoint_in_cell_with_leading_empty_lines(kernel_with_debug):
     code = """
 def f(a, b):

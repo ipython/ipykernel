@@ -100,21 +100,14 @@ class IPythonKernel(KernelBase):
         True,
         help="""Force a second interrupt through code that caught the first one.
 
-        A KeyboardInterrupt can be swallowed by a bare ``except``, which leaves
-        the Stop button looking broken. When that happens the kernel says so and
-        raises ``ForcedInterrupt`` if the user interrupts again shortly after.
-        Needs Python 3.12.
+        The kernel reports a KeyboardInterrupt that the running code caught and ignored,
+        and raises ``ForcedInterrupt`` on the next interrupt. Needs Python 3.12.
         """,
     ).tag(config=True)
 
     escalate_interrupts_within = Float(
         5.0,
-        help="""Seconds in which a second interrupt is forced through.
-
-        The time starts when the kernel reports that the running code caught
-        an interrupt. A user or a connection that needs longer to send the
-        second interrupt can raise it.
-        """,
+        help="Seconds after the report of an ignored interrupt in which the next one is forced.",
     ).tag(config=True)
 
     debugpy_stream = Instance(ZMQStream, allow_none=True)
@@ -360,8 +353,7 @@ class IPythonKernel(KernelBase):
         """Install the SIGINT handler for the duration of a message handler."""
         escalate = self.escalate_interrupts and self._interrupts.available
         handler = self._interrupts.sigint_handler if escalate else signal.default_int_handler
-        # off the main thread (subshells) this raises, which leaves the
-        # escalator disarmed, and signals do not reach those threads anyway
+        # raises off the main thread (subshells), so the escalator stays off there
         self.saved_sigint_handler = signal.signal(signal.SIGINT, handler)
         if escalate:
             self._interrupts.window = self.escalate_interrupts_within
@@ -401,11 +393,8 @@ class IPythonKernel(KernelBase):
                 self._interrupts.note_interrupt(frame)
                 raise KeyboardInterrupt
             self._interrupts.note_interrupt(arrives_as=asyncio.CancelledError)
-            # cancel here: a callback would wait for the tasks that are ready
-            # to run, and those may block as well. A loop that waits in its
-            # selector runs the cancellation only when the selector returns.
-            # Every interrupt cancels again, because the coroutine may have
-            # caught the CancelledError of the one before
+            # cancel now, because a callback would wait for ready tasks that may block too,
+            # and on every interrupt, because the coroutine may have caught the last one
             if not future.done():
                 future.cancel()
 

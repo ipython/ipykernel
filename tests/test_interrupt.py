@@ -11,6 +11,7 @@ import signal
 import sys
 import threading
 import time
+import types
 from contextlib import contextmanager
 
 import IPython
@@ -27,7 +28,7 @@ pytestmark = pytest.mark.skipif(
 SETTLE = 0.1
 WINDOW = 2.0
 
-SOURCE = """
+
 def swallow_forever(state):
     while True:
         try:
@@ -158,27 +159,25 @@ def swallow_converted(state, deadline):
             state["caught"] += 1
 
 
-def run_code(function, *args):
+def _catch_all(function, *args):
     try:
         function(*args)
     except BaseException as error:
         return error
-"""
 
 
-def _namespace(filename):
-    namespace = {"time": time}
-    exec(compile(SOURCE, filename, "exec"), namespace)  # noqa: S102
-    return namespace
+def _as_kernel_code(function):
+    """Copy ``function`` with a file name inside IPython.
 
+    The escalator tells the kernel's code from the user's by the file name.
+    """
+    filename = os.path.join(os.path.dirname(IPython.__file__), "pretend.py")
+    code = function.__code__.replace(co_filename=filename)
+    return types.FunctionType(code, function.__globals__, function.__name__)
 
-#: the same code twice, once claiming to be a notebook cell and once claiming
-#: to be part of IPython, which is how the escalator tells them apart
-USER = _namespace("<user cell>")
-KERNEL = _namespace(os.path.join(os.path.dirname(IPython.__file__), "pretend.py"))
 
 #: catches as IPython does, which ends the escalation
-run_code = KERNEL["run_code"]
+run_code = _as_kernel_code(_catch_all)
 
 
 @contextmanager
@@ -223,10 +222,10 @@ def forced_interrupt():
 def test_second_interrupt_forces_the_cell_to_stop():
     state = {"caught": 0}
     with forced_interrupt() as reports:
-        error = run_code(USER["swallow_forever"], state)
+        error = run_code(swallow_forever, state)
     assert reports == [MESSAGE.format(window=WINDOW)]
     assert isinstance(error, ForcedInterrupt)
-    assert "<user cell>" in str(error)
+    assert "test_interrupt.py" in str(error)
     assert "swallow_forever" in str(error)
     assert state["caught"] == 2
 
@@ -234,7 +233,7 @@ def test_second_interrupt_forces_the_cell_to_stop():
 def test_forced_interrupt_leaves_a_try_around_a_loop():
     state = {"caught": 0}
     with forced_interrupt():
-        error = run_code(USER["swallow_around_a_loop"], state, time.monotonic() + 2)
+        error = run_code(swallow_around_a_loop, state, time.monotonic() + 2)
     assert isinstance(error, ForcedInterrupt)
     assert state["caught"] == 2
 
@@ -242,7 +241,7 @@ def test_forced_interrupt_leaves_a_try_around_a_loop():
 def test_forced_interrupt_leaves_an_outer_handler():
     state = {"caught": 0, "caught outside": 0}
     with forced_interrupt():
-        error = run_code(USER["swallow_twice"], state, time.monotonic() + 2)
+        error = run_code(swallow_twice, state, time.monotonic() + 2)
     assert isinstance(error, ForcedInterrupt)
     assert state == {"caught": 2, "caught outside": 1}
 
@@ -250,7 +249,7 @@ def test_forced_interrupt_leaves_an_outer_handler():
 def test_forced_interrupt_leaves_a_handler_of_the_exception_that_replaced_it():
     state = {"caught": 0}
     with forced_interrupt():
-        error = run_code(USER["swallow_converted"], state, time.monotonic() + 2)
+        error = run_code(swallow_converted, state, time.monotonic() + 2)
     assert isinstance(error, ForcedInterrupt)
     assert state["caught"] == 2
 
@@ -258,7 +257,7 @@ def test_forced_interrupt_leaves_a_handler_of_the_exception_that_replaced_it():
 def test_forced_interrupt_leaves_a_context_manager():
     lock = threading.Lock()
     with forced_interrupt():
-        error = run_code(USER["swallow_in_a_context"], {"caught": 0}, lock)
+        error = run_code(swallow_in_a_context, {"caught": 0}, lock)
     assert isinstance(error, ForcedInterrupt)
     assert not lock.locked()
 
@@ -266,18 +265,20 @@ def test_forced_interrupt_leaves_a_context_manager():
 def test_forced_interrupt_runs_finally():
     state = {"caught": 0, "entered": 0, "left": 0}
     with forced_interrupt():
-        error = run_code(USER["swallow_with_finally"], state)
+        error = run_code(swallow_with_finally, state)
     assert isinstance(error, ForcedInterrupt)
     assert state["left"] == state["entered"]
 
 
 @pytest.mark.parametrize(
-    "function", ["continue_in_a_context", "break_in_a_context", "return_in_a_context"]
+    "function",
+    [continue_in_a_context, break_in_a_context, return_in_a_context],
+    ids=lambda function: function.__name__,
 )
 def test_forced_interrupt_exits_a_context_that_the_handler_jumps_out_of(function):
     lock = threading.Lock()
     with forced_interrupt():
-        error = run_code(USER[function], {"caught": 0}, lock)
+        error = run_code(function, {"caught": 0}, lock)
     assert isinstance(error, ForcedInterrupt)
     assert not lock.locked()
 
@@ -285,7 +286,7 @@ def test_forced_interrupt_exits_a_context_that_the_handler_jumps_out_of(function
 def test_forced_interrupt_runs_a_finally_that_the_handler_jumps_out_of():
     state = {"caught": 0, "entered": 0, "left": 0}
     with forced_interrupt():
-        error = run_code(USER["continue_in_a_try_with_finally"], state, threading.Lock())
+        error = run_code(continue_in_a_try_with_finally, state, threading.Lock())
     assert isinstance(error, ForcedInterrupt)
     assert state["left"] == state["entered"]
 
@@ -295,7 +296,7 @@ def test_one_interrupt_only_warns():
     state = {"caught": 0}
     with escalator(on_report=lambda message: state.update(done=True)) as reports:
         _interrupt_in(0.2)
-        USER["swallow_until"](state, time.monotonic() + 10)
+        swallow_until(state, time.monotonic() + 10)
     assert reports == [MESSAGE.format(window=WINDOW)]
     assert state["caught"] == 1
 
@@ -305,7 +306,7 @@ def test_catching_to_clean_up_and_re_raising_is_quiet():
     with escalator(settle=0.5) as reports:
         _interrupt_in(0.2)
         with pytest.raises(KeyboardInterrupt):
-            USER["cleanup_and_reraise"](state)
+            cleanup_and_reraise(state)
     assert reports == []
     assert state["cleaned"] == 1
 
@@ -314,7 +315,7 @@ def test_an_honoured_interrupt_is_quiet():
     with escalator() as reports:
         _interrupt_in(0.2)
         with pytest.raises(KeyboardInterrupt):
-            USER["never_catches"]({})
+            never_catches({})
     assert reports == []
 
 
@@ -329,7 +330,7 @@ def test_a_request_that_ends_on_another_thread_leaves_the_escalator_armed():
         subshell.start()
         subshell.join()
         _interrupt_in(0.2)
-        USER["swallow_until"](state, time.monotonic() + 2)
+        swallow_until(state, time.monotonic() + 2)
     finally:
         esc.stop()
         signal.signal(signal.SIGINT, saved)
@@ -347,7 +348,7 @@ def test_a_catch_inside_the_kernel_is_quiet():
     state = {"caught": 0}
     with escalator() as reports:
         _interrupt_in(0.2)
-        KERNEL["swallow_until"](state, time.monotonic() + 0.6)
+        _as_kernel_code(swallow_until)(state, time.monotonic() + 0.6)
     assert reports == []
     assert state["caught"] == 1
 
@@ -365,7 +366,7 @@ def test_escalation_window_closes():
 
     with escalator(window=window, on_report=on_report) as reports:
         _interrupt_in(0.2)
-        USER["swallow_until"](state, time.monotonic() + 10)
+        swallow_until(state, time.monotonic() + 10)
     assert state["caught"] == 2
     assert len(reports) == 2
 

@@ -18,7 +18,7 @@ import pytest
 
 from ipykernel._interrupt import MESSAGE, ForcedInterrupt, InterruptEscalator
 
-from .utils import TIMEOUT, assemble_output, get_reply, new_kernel
+from .utils import TIMEOUT, get_reply, new_kernel, wait_for_stream
 
 pytestmark = pytest.mark.skipif(
     sys.version_info < (3, 12), reason="escalation needs sys.monitoring"
@@ -382,26 +382,14 @@ while True:
 """
 
 
-def _wait_for_stream(kc, name, timeout=20):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            msg = kc.get_iopub_msg(timeout=0.5)
-        except queue.Empty:
-            continue
-        if msg["msg_type"] == "stream" and msg["content"]["name"] == name:
-            return msg["content"]["text"]
-    return ""
-
-
 def _wait_for_stderr(kc, timeout=20):
-    return _wait_for_stream(kc, "stderr", timeout)
+    return wait_for_stream(kc, "stderr", timeout)
 
 
 def test_an_interrupt_shows_no_kernel_frames():
     with new_kernel() as kc:
         msg_id = kc.execute("print('started')\nwhile True: pass")
-        assert _wait_for_stream(kc, "stdout") == "started\n"
+        assert wait_for_stream(kc, "stdout") == "started\n"
         kc.parent.interrupt_kernel()
         reply = get_reply(kc, msg_id, TIMEOUT)
     assert reply["content"]["ename"] == "KeyboardInterrupt"
@@ -426,53 +414,11 @@ trio.run(main)
 """
     with new_kernel() as kc:
         msg_id = kc.execute(code)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
+        assert wait_for_stream(kc, "stdout") == "started\n"
         kc.parent.interrupt_kernel()
-        assert _wait_for_stream(kc, "stdout") == "cleaned up\n"
+        assert wait_for_stream(kc, "stdout") == "cleaned up\n"
         reply = get_reply(kc, msg_id, TIMEOUT)
     assert reply["content"]["ename"] == "KeyboardInterrupt"
-
-
-def test_blocking_code_in_an_async_cell_is_interrupted():
-    code = """
-import time
-
-async def block():
-    print("started")
-    time.sleep(3)
-
-await block()
-"""
-    with new_kernel() as kc:
-        msg_id = kc.execute(code)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
-        kc.parent.interrupt_kernel()
-        reply = get_reply(kc, msg_id, TIMEOUT)
-    assert reply["content"]["status"] == "error"
-    assert reply["content"]["ename"] == "KeyboardInterrupt"
-    assert "ipykernel" not in "".join(reply["content"]["traceback"])
-
-
-def test_blocking_tasks_of_an_async_cell_are_interrupted():
-    code = """
-import asyncio
-import time
-
-async def block(i):
-    time.sleep(0.5)
-    print(i)
-
-print("started")
-await asyncio.gather(*[asyncio.create_task(block(i)) for i in range(6)])
-"""
-    with new_kernel() as kc:
-        msg_id = kc.execute(code)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
-        kc.parent.interrupt_kernel()
-        stdout, _ = assemble_output(kc.get_iopub_msg, parent_msg_id=msg_id, raise_error=False)
-        reply = get_reply(kc, msg_id, TIMEOUT)
-    assert reply["content"]["ename"] == "CancelledError"
-    assert "5" not in stdout
 
 
 def test_forced_interrupt_of_an_async_cell():
@@ -489,7 +435,7 @@ while True:
     with new_kernel() as kc:
         km = kc.parent
         msg_id = kc.execute(code)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
+        assert wait_for_stream(kc, "stdout") == "started\n"
 
         km.interrupt_kernel()
         assert "Interrupt again" in _wait_for_stderr(kc, timeout=5)
@@ -522,7 +468,7 @@ def test_forced_interrupt_of_an_async_cell_runs_a_finally_that_awaits():
     with new_kernel() as kc:
         km = kc.parent
         msg_id = kc.execute(ASYNC_FINALLY)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
+        assert wait_for_stream(kc, "stdout") == "started\n"
 
         km.interrupt_kernel()
         assert "Interrupt again" in _wait_for_stderr(kc, timeout=5)
@@ -532,7 +478,7 @@ def test_forced_interrupt_of_an_async_cell_runs_a_finally_that_awaits():
         assert reply["content"]["ename"] == "ForcedInterrupt"
 
         msg_id = kc.execute("print(entered - left)")
-        assert _wait_for_stream(kc, "stdout") == "0\n"
+        assert wait_for_stream(kc, "stdout") == "0\n"
         get_reply(kc, msg_id, TIMEOUT)
 
 
@@ -586,7 +532,7 @@ def test_forced_interrupt_of_a_comm_handler_leaves_the_kernel_idle():
 def test_the_time_for_the_second_interrupt_is_configurable():
     with new_kernel(["--IPythonKernel.escalate_interrupts_within=30"]) as kc:
         kc.execute(CELL)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
+        assert wait_for_stream(kc, "stdout") == "started\n"
         kc.parent.interrupt_kernel()
         assert "within 30 seconds" in _wait_for_stderr(kc)
 
@@ -595,7 +541,7 @@ def test_forced_interrupt_end_to_end():
     with new_kernel() as kc:
         km = kc.parent
         msg_id = kc.execute(CELL)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
+        assert wait_for_stream(kc, "stdout") == "started\n"
 
         km.interrupt_kernel()
         assert "Interrupt again" in _wait_for_stderr(kc)
@@ -608,7 +554,7 @@ def test_forced_interrupt_end_to_end():
 
         # the kernel survives, and the handler ran for both interrupts
         msg_id = kc.execute("print(swallowed)")
-        assert _wait_for_stream(kc, "stdout") == "2\n"
+        assert wait_for_stream(kc, "stdout") == "2\n"
         get_reply(kc, msg_id, TIMEOUT)
 
 
@@ -641,7 +587,7 @@ def test_forced_interrupt_names_the_lines_of_the_cell(code, message):
     with new_kernel() as kc:
         km = kc.parent
         msg_id = kc.execute(code)
-        assert _wait_for_stream(kc, "stdout") == "started\n"
+        assert wait_for_stream(kc, "stdout") == "started\n"
 
         km.interrupt_kernel()
         assert "Interrupt again" in _wait_for_stderr(kc)

@@ -19,10 +19,6 @@ from types import CodeType, FrameType
 TOOL_ID = 4
 TOOL_NAME = "ipykernel-interrupt"
 
-#: How long after an ignored interrupt a second one counts as "force it"
-#: rather than as a fresh interrupt.
-WINDOW = 5.0
-
 #: How long to wait before believing an interrupt was really swallowed.
 #: Catching KeyboardInterrupt to clean up and then re-raising is a legitimate
 #: pattern, and the kernel should stay quiet about it.
@@ -220,7 +216,7 @@ class InterruptEscalator:
     def __init__(
         self,
         report: t.Callable[[str], t.Any],
-        window: float = WINDOW,
+        window: float = 5.0,
         settle: float = SETTLE,
         code_name: t.Callable[[str], tuple[str, str] | None] | None = None,
     ) -> None:
@@ -331,7 +327,9 @@ class InterruptEscalator:
             self._follow(code, offset, sys._getframe(1))
         elif self._phase is _Phase.ARMED:
             self._phase = _Phase.CAUGHT
-            self._start_timer(self._settle, self._send_notice)
+            self._timer = threading.Timer(self._settle, self._send_notice)
+            self._timer.daemon = True
+            self._timer.start()
 
     def _follow(self, code: CodeType, offset: int, frame: FrameType) -> None:
         """Watch the handler at ``offset`` of ``frame`` until it ends."""
@@ -464,20 +462,8 @@ class InterruptEscalator:
 
     # -- timers -----------------------------------------------------------
 
-    def _start_timer(self, delay: float, target: t.Callable[[], None]) -> None:
-        timer = threading.Timer(delay, target)
-        timer.daemon = True
-        self._timer = timer
-        timer.start()
-
-    def _cancel_timer(self) -> None:
-        timer, self._timer = self._timer, None
-        if timer is not None:
-            timer.cancel()
-
     def _send_notice(self) -> None:
         """Tell the user a second interrupt will be forced through."""
-        self._timer = None
         if self._phase is not _Phase.CAUGHT:
             # the handler finished: the interrupt did its job after all
             return
@@ -489,7 +475,9 @@ class InterruptEscalator:
             pass
 
     def _reset(self) -> None:
-        self._cancel_timer()
+        timer, self._timer = self._timer, None
+        if timer is not None:
+            timer.cancel()
         self._release()
         self._phase = _Phase.ARMED
         self._raised_in = None

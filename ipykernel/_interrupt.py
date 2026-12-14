@@ -76,24 +76,47 @@ def _line_of(code: CodeType, offset: int) -> int:
     return after[1] if after is not None else code.co_firstlineno
 
 
-class _Layout:
-    """The exception table and the unconditional jumps of a code object."""
+class _Swallow:
+    """A handler that ended without raising, and the cleanup to run before the raise.
 
-    def __init__(self, code: CodeType) -> None:
+    A ``return``, ``break`` or ``continue`` in the handler leaves the ``with``
+    and ``finally`` blocks around it. The compiler copies their cleanup between
+    the ``POP_EXCEPT`` and the jump, outside of those blocks, so a raise in that
+    copy would skip the rest of it.
+    """
+
+    def __init__(self, code: CodeType, handler: int, popped_at: int) -> None:
         self._bytecode = dis.Bytecode(code)
         # in every version since 3.11, but not in the docs
         entries = self._bytecode.exception_entries  # type: ignore[attr-defined]
         self._entries: list[tuple[int, int, int]] = [(e.start, e.end, e.target) for e in entries]
         self._jumps: dict[int, int] | None = None
+        self._popped_at = popped_at
+        # under the handler of the pop, the blocks clean up as the raise leaves them
+        self._unwinding = self._handler_of(popped_at + 2) != self._handler_of(popped_at)
+        # the code that pops the exception state of the handler on a raise
+        # comes after all of the handler, the copied cleanup included
+        end = self._handler_of(handler)
+        self._handler_end = len(code.co_code) if end is None else end
 
-    def handler_of(self, offset: int) -> int | None:
+    def runs_cleanup(self, op: int, offset: int) -> bool:
+        """Whether the instruction ``op`` at ``offset`` must run before the raise."""
+        if not self._unwinding or op in _RETURNS:
+            return False
+        target = self._jump_target(offset) if op in _JUMPS else None
+        if target is None:
+            return True
+        # a jump inside the handler code is part of the cleanup, such as a loop
+        return self._popped_at < target < self._handler_end
+
+    def _handler_of(self, offset: int) -> int | None:
         """Where an exception raised at ``offset`` goes."""
         for start, end, target in self._entries:
             if start <= offset < end:
                 return target
         return None
 
-    def jump_target(self, offset: int) -> int | None:
+    def _jump_target(self, offset: int) -> int | None:
         """Where the unconditional jump at ``offset`` goes."""
         if self._jumps is None:
             # 1 to 2 ms for 100 lines, so only a jump out of a handler pays it
@@ -229,12 +252,7 @@ class InterruptEscalator:
         self._frame: FrameType | None = None
         self._handler = 0
         self._depth = 0
-        self._swallowed = False
-        # the pop that swallowed, and whether cleanup copied after it runs first
-        self._popped_at = 0
-        self._layout: _Layout | None = None
-        self._unwinding = False
-        self._handler_end = 0
+        self._swallowed: _Swallow | None = None
         # what the followed frame caught last, and what left a followed handler
         # in place of the interrupt, as Abort does in Click
         self._handled: BaseException | None = None
@@ -326,8 +344,7 @@ class InterruptEscalator:
         self._frame = frame
         self._handler = offset
         self._depth = 0
-        self._swallowed = False
-        self._layout = None
+        self._swallowed = None
 
     def _unfollow(self) -> None:
         code, self._code = self._code, None
@@ -340,14 +357,14 @@ class InterruptEscalator:
         if sys._getframe(1) is not self._frame:
             # another call of the same function
             return
-        if self._swallowed:
-            if self._runs_cleanup(code, offset):
+        op = self._bytecode[offset]
+        if self._swallowed is not None:
+            if self._swallowed.runs_cleanup(op, offset):
                 return
             msg = self._message(code, _line_of(code, self._handler))
             self._raised_in = self._frame
             self._unfollow()
             raise ForcedInterrupt(msg)
-        op = self._bytecode[offset]
         if op == _PUSH_EXC_INFO:
             self._depth += 1
         elif op == _POP_EXCEPT:
@@ -360,37 +377,9 @@ class InterruptEscalator:
                     self._unfollow()
                 else:
                     # raise once the pop has restored the exception state
-                    self._swallowed = True
-                    self._popped_at = offset
+                    self._swallowed = _Swallow(code, self._handler, offset)
         elif op == _RERAISE and self._depth <= 0:
             self._unfollow()
-
-    def _runs_cleanup(self, code: CodeType, offset: int) -> bool:
-        """Whether the instruction at ``offset`` must run before the raise.
-
-        A ``return``, ``break`` or ``continue`` in the handler leaves the
-        ``with`` and ``finally`` blocks around it. The compiler copies their
-        cleanup between the pop and the jump, outside of those blocks, so a
-        raise in that copy would skip the rest of it.
-        """
-        if self._layout is None:
-            self._layout = _Layout(code)
-            # under the handler of the pop, the blocks clean up as the raise leaves them
-            self._unwinding = self._layout.handler_of(offset) != self._layout.handler_of(
-                self._popped_at
-            )
-            # the code that pops the exception state of the handler on a raise
-            # comes after all of the handler, the copied cleanup included
-            end = self._layout.handler_of(self._handler)
-            self._handler_end = len(self._bytecode) if end is None else end
-        op = self._bytecode[offset]
-        if not self._unwinding or op in _RETURNS:
-            return False
-        target = self._layout.jump_target(offset) if op in _JUMPS else None
-        if target is None:
-            return True
-        # a jump inside the handler code is part of the cleanup, such as a loop
-        return self._popped_at < target < self._handler_end
 
     def _claim(self) -> bool:
         """Take the monitoring tool id, held from the first interrupt on."""

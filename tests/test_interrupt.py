@@ -38,6 +38,14 @@ def swallow_forever(state):
             state["caught"] += 1
 
 
+def swallow_as(state):
+    while True:
+        try:
+            time.sleep(0.005)
+        except BaseException as caught:
+            state["last"] = caught
+
+
 def swallow_until(state, deadline):
     while time.monotonic() < deadline and not state.get("done"):
         try:
@@ -107,6 +115,16 @@ def continue_in_a_context(state, context):
                 time.sleep(0.005)
             except BaseException:
                 state["caught"] += 1
+                continue
+
+
+def continue_as_in_a_context(state, context):
+    while True:
+        with context:
+            try:
+                time.sleep(0.005)
+            except BaseException as caught:
+                state["last"] = caught
                 continue
 
 
@@ -227,6 +245,17 @@ def test_second_interrupt_forces_the_cell_to_stop():
     assert state["caught"] == 2
 
 
+def test_the_exception_variable_is_deleted_before_the_forced_interrupt():
+    # the compiler ends `except ... as caught` with `caught = None; del caught`
+    with forced_interrupt():
+        error = run_code(swallow_as, {})
+    tb = error.__traceback__
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    assert tb.tb_frame.f_code is swallow_as.__code__
+    assert "caught" not in tb.tb_frame.f_locals
+
+
 def test_forced_interrupt_leaves_a_try_around_a_loop():
     state = {"caught": 0}
     with forced_interrupt():
@@ -269,7 +298,7 @@ def test_forced_interrupt_runs_finally():
 
 @pytest.mark.parametrize(
     "function",
-    [continue_in_a_context, break_in_a_context, return_in_a_context],
+    [continue_in_a_context, continue_as_in_a_context, break_in_a_context, return_in_a_context],
     ids=lambda function: function.__name__,
 )
 def test_forced_interrupt_exits_a_context_that_the_handler_jumps_out_of(function):

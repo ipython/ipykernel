@@ -77,14 +77,20 @@ class _Swallow:
         self._entries: list[tuple[int, int, int]] = [(e.start, e.end, e.target) for e in entries]
         self._jumps: dict[int, int] | None = None
         self._popped_at = popped_at
+        # the raise waits for the end of `except ... as name`: name = None; del name
+        ops = code.co_code[popped_at + 2 : popped_at + 8 : 2]
+        deletes = [dis.opname[op].split("_")[0] for op in ops] == ["LOAD", "STORE", "DELETE"]
+        self._name_deleted_at = popped_at + 8 if deletes else popped_at + 2
         # under the handler of the pop, the blocks clean up as the raise leaves them
-        self._unwinding = self._handler_of(popped_at + 2) != self._handler_of(popped_at)
+        self._unwinding = self._handler_of(self._name_deleted_at) != self._handler_of(popped_at)
         # the block that unwinds the handler on a raise comes after all of its code
         end = self._handler_of(handler)
         self._handler_end = len(code.co_code) if end is None else end
 
     def runs_cleanup(self, op: int, offset: int) -> bool:
         """Whether the instruction ``op`` at ``offset`` must run before the raise."""
+        if offset < self._name_deleted_at:
+            return True
         if not self._unwinding or op in _RETURNS:
             return False
         target = self._jump_target(offset) if op in _JUMPS else None

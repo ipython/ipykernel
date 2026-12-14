@@ -1,9 +1,19 @@
 """Test async/await integration"""
 
+import sys
+
 import pytest
 
 from .test_message_spec import validate_message
-from .utils import TIMEOUT, execute, flush_channels, start_new_kernel
+from .utils import (
+    TIMEOUT,
+    assemble_output,
+    execute,
+    flush_channels,
+    get_reply,
+    start_new_kernel,
+    wait_for_stream,
+)
 
 KC = KM = None
 
@@ -59,3 +69,51 @@ def test_async_interrupt(asynclib, request):
     assert reply["ename"] in {"CancelledError", "KeyboardInterrupt"}
 
     flush_channels(KC)
+
+
+def test_blocking_code_in_an_async_cell_is_interrupted():
+    assert KC is not None
+    assert KM is not None
+    code = """
+import time
+
+async def block():
+    print("started")
+    time.sleep(3)
+
+await block()
+"""
+    msg_id = KC.execute(code)
+    assert wait_for_stream(KC, "stdout") == "started\n"
+    KM.interrupt_kernel()
+    reply = get_reply(KC, msg_id, TIMEOUT)
+    assert reply["content"]["status"] == "error"
+    assert reply["content"]["ename"] == "KeyboardInterrupt"
+    if sys.version_info >= (3, 12):
+        # the kernel cuts its signal handler from the traceback with sys.monitoring
+        assert "ipykernel" not in "".join(reply["content"]["traceback"])
+
+
+def test_blocking_tasks_of_an_async_cell_are_interrupted():
+    assert KC is not None
+    assert KM is not None
+    code = """
+import asyncio
+import time
+
+async def block(i):
+    time.sleep(0.5)
+    print(i)
+
+print("started")
+await asyncio.gather(*[asyncio.create_task(block(i)) for i in range(6)])
+"""
+    msg_id = KC.execute(code)
+    assert wait_for_stream(KC, "stdout") == "started\n"
+    KM.interrupt_kernel()
+    stdout, _ = assemble_output(
+        KC.get_iopub_msg, timeout=TIMEOUT, parent_msg_id=msg_id, raise_error=False
+    )
+    reply = get_reply(KC, msg_id, TIMEOUT)
+    assert reply["content"]["ename"] == "CancelledError"
+    assert "5" not in stdout

@@ -387,6 +387,13 @@ def _wait_for_stderr(kc, timeout=20):
     return wait_for_stream(kc, "stderr", timeout)
 
 
+def _interrupt_twice(kc):
+    """Interrupt, wait for the notice, and interrupt again."""
+    kc.parent.interrupt_kernel()
+    assert "Interrupt again" in _wait_for_stderr(kc)
+    kc.parent.interrupt_kernel()
+
+
 def test_an_interrupt_shows_no_kernel_frames():
     with new_kernel() as kc:
         msg_id = kc.execute("print('started')\nwhile True: pass")
@@ -434,14 +441,9 @@ while True:
         pass
 """
     with new_kernel() as kc:
-        km = kc.parent
         msg_id = kc.execute(code)
         assert wait_for_stream(kc, "stdout") == "started\n"
-
-        km.interrupt_kernel()
-        assert "Interrupt again" in _wait_for_stderr(kc, timeout=5)
-
-        km.interrupt_kernel()
+        _interrupt_twice(kc)
         reply = get_reply(kc, msg_id, TIMEOUT)
     assert reply["content"]["ename"] == "ForcedInterrupt"
 
@@ -467,14 +469,9 @@ while True:
 
 def test_forced_interrupt_of_an_async_cell_runs_a_finally_that_awaits():
     with new_kernel() as kc:
-        km = kc.parent
         msg_id = kc.execute(ASYNC_FINALLY)
         assert wait_for_stream(kc, "stdout") == "started\n"
-
-        km.interrupt_kernel()
-        assert "Interrupt again" in _wait_for_stderr(kc, timeout=5)
-
-        km.interrupt_kernel()
+        _interrupt_twice(kc)
         reply = get_reply(kc, msg_id, TIMEOUT)
         assert reply["content"]["ename"] == "ForcedInterrupt"
 
@@ -513,18 +510,13 @@ def _wait_for_iopub(kc, msg_type, parent_id=None, timeout=20):
 
 def test_forced_interrupt_of_a_comm_handler_leaves_the_kernel_idle():
     with new_kernel() as kc:
-        km = kc.parent
         kc.execute(COMM)
         comm_id = _wait_for_iopub(kc, "comm_open")["content"]["comm_id"]
         msg = kc.session.msg("comm_msg", {"comm_id": comm_id, "data": {}})
         kc.shell_channel.send(msg)
         msg_id = msg["header"]["msg_id"]
         assert _wait_for_iopub(kc, "status", msg_id)["content"]["execution_state"] == "busy"
-
-        km.interrupt_kernel()
-        assert "Interrupt again" in _wait_for_stderr(kc)
-
-        km.interrupt_kernel()
+        _interrupt_twice(kc)
         status = _wait_for_iopub(kc, "status", msg_id, timeout=5)
         assert status is not None
         assert status["content"]["execution_state"] == "idle"
@@ -540,14 +532,9 @@ def test_the_time_for_the_second_interrupt_is_configurable():
 
 def test_forced_interrupt_end_to_end():
     with new_kernel() as kc:
-        km = kc.parent
         msg_id = kc.execute(CELL)
         assert wait_for_stream(kc, "stdout") == "started\n"
-
-        km.interrupt_kernel()
-        assert "Interrupt again" in _wait_for_stderr(kc)
-
-        km.interrupt_kernel()
+        _interrupt_twice(kc)
         reply = get_reply(kc, msg_id, TIMEOUT)
         assert reply["content"]["status"] == "error"
         assert reply["content"]["ename"] == "ForcedInterrupt"
@@ -586,14 +573,9 @@ while True:
 )
 def test_forced_interrupt_names_the_lines_of_the_cell(code, message):
     with new_kernel() as kc:
-        km = kc.parent
         msg_id = kc.execute(code)
         assert wait_for_stream(kc, "stdout") == "started\n"
-
-        km.interrupt_kernel()
-        assert "Interrupt again" in _wait_for_stderr(kc)
-
-        km.interrupt_kernel()
+        _interrupt_twice(kc)
         reply = get_reply(kc, msg_id, TIMEOUT)
     cell = f"Cell In[{reply['content']['execution_count']}]"
     assert reply["content"]["evalue"] == message.format(cell=cell)

@@ -182,10 +182,7 @@ run_code = _as_kernel_code(_catch_all)
 
 @contextmanager
 def escalator(settle=SETTLE, window=WINDOW, on_report=None):
-    """Arm an escalator on the real SIGINT path, as pre_handler_hook does.
-
-    A test acts on a notice through ``on_report``, in place of a fixed delay.
-    """
+    """Arm an escalator on the real SIGINT path, as pre_handler_hook does."""
     reports: list[str] = []
 
     def report(message):
@@ -204,7 +201,6 @@ def escalator(settle=SETTLE, window=WINDOW, on_report=None):
 
 
 def _interrupt_in(delay):
-    """Ask the main thread to run its SIGINT handler, as SIGINT would."""
     timer = threading.Timer(delay, _thread.interrupt_main)
     timer.daemon = True
     timer.start()
@@ -292,7 +288,6 @@ def test_forced_interrupt_runs_a_finally_that_the_handler_jumps_out_of():
 
 
 def test_one_interrupt_only_warns():
-    """A single ignored interrupt is reported, and the code keeps running."""
     state = {"caught": 0}
     with escalator(on_report=lambda message: state.update(done=True)) as reports:
         _interrupt_in(0.2)
@@ -354,7 +349,6 @@ def test_a_catch_inside_the_kernel_is_quiet():
 
 
 def test_escalation_window_closes():
-    """Once the window has passed, the next interrupt starts again from scratch."""
     state = {"caught": 0}
     window = 0.4
 
@@ -384,7 +378,6 @@ while True:
 
 
 def _interrupt_twice(kc):
-    """Interrupt, wait for the notice, and interrupt again."""
     kc.parent.interrupt_kernel()
     assert "Interrupt again" in wait_for_stream(kc, "stderr")
     kc.parent.interrupt_kernel()

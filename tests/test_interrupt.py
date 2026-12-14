@@ -383,14 +383,10 @@ while True:
 """
 
 
-def _wait_for_stderr(kc, timeout=20):
-    return wait_for_stream(kc, "stderr", timeout)
-
-
 def _interrupt_twice(kc):
     """Interrupt, wait for the notice, and interrupt again."""
     kc.parent.interrupt_kernel()
-    assert "Interrupt again" in _wait_for_stderr(kc)
+    assert "Interrupt again" in wait_for_stream(kc, "stderr")
     kc.parent.interrupt_kernel()
 
 
@@ -527,7 +523,7 @@ def test_the_time_for_the_second_interrupt_is_configurable():
         kc.execute(CELL)
         assert wait_for_stream(kc, "stdout") == "started\n"
         kc.parent.interrupt_kernel()
-        assert "within 30 seconds" in _wait_for_stderr(kc)
+        assert "within 30 seconds" in wait_for_stream(kc, "stderr")
 
 
 def test_forced_interrupt_end_to_end():

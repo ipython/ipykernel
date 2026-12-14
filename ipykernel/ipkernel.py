@@ -189,7 +189,7 @@ class IPythonKernel(KernelBase):
         self.shell.display_pub.pub_socket = self.iopub_socket  # type:ignore[attr-defined]
 
         self._interrupts = InterruptEscalator(
-            report=self._report_ignored_interrupt,
+            report=lambda message: print(message, file=sys.stderr),
             # added in IPython 8.7
             code_name=getattr(self.shell.compile, "format_code_name", None),
         )
@@ -355,10 +355,6 @@ class IPythonKernel(KernelBase):
         # Ignore the incrementing done by KernelBase, in favour of our shell's
         # execution counter.
         pass
-
-    def _report_ignored_interrupt(self, message: str) -> None:
-        """Tell the user that the running code is ignoring interrupts."""
-        print(message, file=sys.stderr)
 
     def pre_handler_hook(self):
         """Install the SIGINT handler for the duration of a message handler."""

@@ -405,8 +405,9 @@ class IPythonKernel(KernelBase):
                 self._interrupts.note_interrupt(frame)
                 raise KeyboardInterrupt
             self._interrupts.note_interrupt(arrives_as=asyncio.CancelledError)
-            # cancel here, as asyncio.Runner does: a callback would wait for
-            # the tasks that are ready to run, and those may block as well.
+            # cancel here: a callback would wait for the tasks that are ready
+            # to run, and those may block as well. A loop that waits in its
+            # selector runs the cancellation only when the selector returns.
             # Every interrupt cancels again, because the coroutine may have
             # caught the CancelledError of the one before
             if not future.done():

@@ -14,14 +14,11 @@ import typing as t
 from pathlib import Path
 from types import CodeType, FrameType
 
-# ``sys.monitoring`` reserves tool ids 0 (debugger), 1 (coverage), 2 (profiler)
-# and 5 (optimizer). Ids 3 and 4 are free for general use.
+# sys.monitoring leaves tool ids 3 and 4 free for general use
 TOOL_ID = 4
 TOOL_NAME = "ipykernel-interrupt"
 
-#: How long to wait before believing an interrupt was really swallowed.
-#: Catching KeyboardInterrupt to clean up and then re-raising is a legitimate
-#: pattern, and the kernel should stay quiet about it.
+#: seconds before the notice, so that code that cleans up and re-raises gets none
 SETTLE = 0.5
 
 MESSAGE = (
@@ -40,27 +37,18 @@ _JUMPS = {
     if name in dis.opmap
 }
 
-# without these opcodes a handler that swallows cannot be told from one that
-# re-raises, and the kernel must not offer a forced interrupt that it cannot do
 _available = sys.version_info >= (3, 12) and None not in (_PUSH_EXC_INFO, _POP_EXCEPT, _RERAISE)
 
 
 class ForcedInterrupt(BaseException):
-    """Interrupt delivered after an earlier one was caught and ignored.
+    """Interrupt forced through code that caught the one before.
 
-    Deliberately not a subclass of :exc:`KeyboardInterrupt`, so that the
-    ``except KeyboardInterrupt`` which swallowed the first interrupt does not
-    swallow this one as well.
+    Not a :exc:`KeyboardInterrupt`, so that ``except KeyboardInterrupt`` does not catch it.
     """
 
 
 def _line_of(code: CodeType, offset: int) -> int:
-    """Return the source line for a bytecode offset.
-
-    ``EXCEPTION_HANDLED`` reports the offset of the handler entry, and that
-    instruction carries no line of its own, so fall forward to the first line
-    at or after it: the ``except`` clause.
-    """
+    """Return the line of ``offset``, or the next line: a handler entry has none."""
     after: tuple[int, int] | None = None
     for start, end, line in code.co_lines():
         if line is None:
@@ -90,8 +78,7 @@ class _Swallow:
         self._popped_at = popped_at
         # under the handler of the pop, the blocks clean up as the raise leaves them
         self._unwinding = self._handler_of(popped_at + 2) != self._handler_of(popped_at)
-        # the code that pops the exception state of the handler on a raise
-        # comes after all of the handler, the copied cleanup included
+        # the block that unwinds the handler on a raise comes after all of its code
         end = self._handler_of(handler)
         self._handler_end = len(code.co_code) if end is None else end
 
@@ -106,14 +93,12 @@ class _Swallow:
         return self._popped_at < target < self._handler_end
 
     def _handler_of(self, offset: int) -> int | None:
-        """Where an exception raised at ``offset`` goes."""
         for start, end, target in self._entries:
             if start <= offset < end:
                 return target
         return None
 
     def _jump_target(self, offset: int) -> int | None:
-        """Where the unconditional jump at ``offset`` goes."""
         if self._jumps is None:
             # 1 to 2 ms for 100 lines, so only a jump out of a handler pays it
             self._jumps = {i.offset: i.argval for i in self._bytecode if i.opcode in _JUMPS}
@@ -121,11 +106,7 @@ class _Swallow:
 
 
 def _cut_traceback(exception: BaseException, frame: FrameType) -> None:
-    """End the traceback of ``exception`` at ``frame``.
-
-    The SIGINT handler and the monitoring callbacks are Python functions, so
-    they would show as the innermost frames of the exceptions they raise.
-    """
+    """End the traceback at ``frame``, to hide the SIGINT handler and the callbacks."""
     tb = exception.__traceback__
     while tb is not None:
         if tb.tb_frame is frame:
@@ -135,13 +116,8 @@ def _cut_traceback(exception: BaseException, frame: FrameType) -> None:
 
 
 def _kernel_dirs() -> tuple[str, ...]:
-    """Directories whose code is the kernel's own, not the user's.
-
-    IPython's ``run_code`` and the kernel's message dispatch both catch
-    KeyboardInterrupt on purpose. Those catches mean the interrupt worked.
-    """
-    # compared against co_filename as plain prefixes, so do not resolve
-    # symlinks here: that would stop matching the paths the compiler recorded
+    """Directories whose code is the kernel's own, not the user's."""
+    # no resolve(): co_filename keeps the symlinks
     dirs = {str(Path(__file__).parent)}
     for name in ("IPython", "asyncio"):
         module = sys.modules.get(name)
@@ -151,7 +127,7 @@ def _kernel_dirs() -> tuple[str, ...]:
     return tuple(dirs)
 
 
-_TYPES: tuple[type[BaseException], ...] = (KeyboardInterrupt, ForcedInterrupt)
+_INTERRUPT_TYPES: tuple[type[BaseException], ...] = (KeyboardInterrupt, ForcedInterrupt)
 
 
 class _Phase(enum.Enum):
@@ -189,27 +165,11 @@ class _DefaultIntHandler:
 
 
 class InterruptEscalator:
-    """Notice that an interrupt was ignored, and force the next one through.
+    """Notice that the running code swallowed an interrupt, and force the next one through.
 
-    A ``KeyboardInterrupt`` is an ordinary exception, so a bare ``except`` or
-    ``except BaseException`` swallows it and the cell keeps running. The
-    ``EXCEPTION_HANDLED`` event of :mod:`sys.monitoring` reports every caught
-    exception, which lets the kernel see that happen.
-
-    A forced interrupt starts as one more ``KeyboardInterrupt``. From then on,
-    each handler that catches the interrupt is followed with ``INSTRUCTION``
-    events to its end. A handler that re-raises is left alone, so ``finally``
-    blocks and context managers do their work. A handler that ends without
-    re-raising has swallowed the interrupt, and :exc:`ForcedInterrupt` is raised
-    from the instruction after it. That point is outside the ``try`` which
-    caught the interrupt, so the raise is not caught by it again. A handler that
-    ends with ``return``, ``break`` or ``continue`` first runs the cleanup of the
-    ``with`` and ``finally`` blocks that it leaves, and the raise comes from the
-    jump or the return after that cleanup. An outer
-    handler that swallows the :exc:`ForcedInterrupt` gets the same treatment,
-    and so does the handler of an exception that was raised in place of the
-    interrupt, until the message handler ends.
-
+    After the notice, each ``except`` block that catches the next interrupt runs to its end,
+    and :exc:`ForcedInterrupt` is raised after the block that swallows it.
+    ``window`` and ``settle`` are in seconds.
     Needs Python 3.12. On older versions every method here does nothing.
     """
 
@@ -220,19 +180,15 @@ class InterruptEscalator:
         settle: float = SETTLE,
         code_name: t.Callable[[str], tuple[str, str] | None] | None = None,
     ) -> None:
-        #: SIGINT handler that raises KeyboardInterrupt, and watches for the
-        #: code ignoring it
         self.sigint_handler = _DefaultIntHandler(self.note_interrupt)
         self._report = report
         # IPython's format_code_name: ("Cell", "In[3]") for the file name of a cell
         self._code_name = code_name
-        #: how long after the notice an interrupt is forced, in seconds
         self.window = window
         self._settle = settle
         self._kernel_dirs = _kernel_dirs()
         self._thread_ident: int | None = None
-        # the exceptions that an interrupt reaches the code as
-        self._types: tuple[type[BaseException], ...] = _TYPES
+        self._interrupt_types = _INTERRUPT_TYPES
         self._claimed = False
         self._watching = False
         self._phase = _Phase.ARMED
@@ -294,14 +250,13 @@ class InterruptEscalator:
         while frame is not None and frame.f_globals is globals():
             frame = frame.f_back
         self._raised_in = frame
-        if arrives_as is not None and arrives_as not in self._types:
-            self._types = (*self._types, arrives_as)
+        if arrives_as is not None and arrives_as not in self._interrupt_types:
+            self._interrupt_types = (*self._interrupt_types, arrives_as)
         if self._phase is _Phase.NOTICE_SENT:
             if time.monotonic() - self._notice_sent_at <= self.window:
                 self._arrived = self._arrival(frame)
                 self._phase = _Phase.FORCING
             else:
-                # too late to force it: the next catch sends a new notice
                 self._phase = _Phase.ARMED
         self._watch(True)
 
@@ -312,7 +267,7 @@ class InterruptEscalator:
             return
         if self._frame is not None and sys._getframe(1) is self._frame:
             self._handled = exception
-        if not isinstance(exception, self._types) and exception is not self._replacement:
+        if not isinstance(exception, self._interrupt_types) and exception is not self._replacement:
             if self._phase is _Phase.NOTICE_SENT:
                 # no interrupt is on its way between the notice and the next one
                 self._watch(False)
@@ -321,7 +276,7 @@ class InterruptEscalator:
         if frame is not None:
             _cut_traceback(exception, frame)
         if code.co_filename.startswith(self._kernel_dirs):
-            # the kernel or IPython caught it, which means it worked
+            # the kernel, IPython's run_code and asyncio catch interrupts on purpose
             return
         if self._phase is _Phase.FORCING:
             self._follow(code, offset, sys._getframe(1))
@@ -387,7 +342,6 @@ class InterruptEscalator:
         try:
             mon.use_tool_id(TOOL_ID, TOOL_NAME)
         except ValueError:
-            # another tool holds the id; escalation is unavailable
             return False
         mon.register_callback(TOOL_ID, mon.events.EXCEPTION_HANDLED, self._on_exception_handled)
         mon.register_callback(TOOL_ID, mon.events.INSTRUCTION, self._on_instruction)
@@ -406,11 +360,7 @@ class InterruptEscalator:
             self._watching = False
 
     def _release(self) -> None:
-        """Give the tool id back, so another kernel in this process can use it.
-
-        Never called from the monitoring callback: freeing a tool id while one
-        of its own callbacks is on the stack is not worth the risk.
-        """
+        """Give the tool id back; never from a callback of that tool id."""
         self._unfollow()
         self._watch(False)
         if self._claimed:
@@ -435,23 +385,17 @@ class InterruptEscalator:
         return place
 
     def _message(self, code: CodeType, line: int) -> str:
-        """Say where the interrupt arrived, and where the ``except`` that ignored it is."""
         caught_at = self._place(code, line)
         if self._arrived is None:
             return f"interrupt was caught and ignored at {caught_at}"
         arrived_code, arrived_line = self._arrived
         if arrived_code is code:
-            # the same cell and function: the line is enough
             caught_at = f"line {line}"
         arrived_at = self._place(arrived_code, arrived_line)
         return f"interrupt at {arrived_at} was caught and ignored at {caught_at}"
 
     def _arrival(self, frame: FrameType | None) -> tuple[CodeType, int] | None:
-        """Find the line that ran when the interrupt arrived.
-
-        The line of the innermost cell is the one the user wrote, even when the
-        interrupt arrived in a library that the cell called.
-        """
+        """Find the line of the innermost cell that ran when the interrupt arrived."""
         innermost = frame
         while frame is not None and self._cell_of(frame.f_code) is None:
             frame = frame.f_back
@@ -482,5 +426,5 @@ class InterruptEscalator:
         self._phase = _Phase.ARMED
         self._raised_in = None
         self._arrived = None
-        self._types = _TYPES
+        self._interrupt_types = _INTERRUPT_TYPES
         self._replacement = None

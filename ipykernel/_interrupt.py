@@ -425,6 +425,8 @@ class InterruptEscalator:
         timer, self._timer = self._timer, None
         if timer is not None:
             timer.cancel()
+            # a notice under way would set the phase of the next message handler
+            timer.join()
         self._release()
         self._phase = _Phase.ARMED
         self._raised_in = None

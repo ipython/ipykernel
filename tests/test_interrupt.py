@@ -333,6 +333,23 @@ def test_a_request_that_ends_on_another_thread_leaves_the_escalator_armed():
     assert state.get("done")
 
 
+def test_a_request_ends_after_its_notice():
+    state = {"caught": 0}
+    order = []
+
+    def on_report(message):
+        state["done"] = True
+        # the request ends while the notice is under way
+        time.sleep(0.5)
+        order.append("notice")
+
+    with escalator(on_report=on_report):
+        _interrupt_in(0.2)
+        swallow_until(state, time.monotonic() + 10)
+    order.append("request ended")
+    assert order == ["notice", "request ended"]
+
+
 def test_the_signal_handler_passes_for_the_default_one():
     """Trio and Twisted handle SIGINT themselves only when they find the default handler."""
     handler = InterruptEscalator(report=print).sigint_handler

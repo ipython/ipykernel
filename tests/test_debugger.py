@@ -684,3 +684,35 @@ f(2, 3)"""
     assert execution_states.count("busy") == 4
     assert execution_states.count("idle") == 4
     assert execution_states == ["busy", "idle"] * 4
+
+
+def test_debugpy_not_imported_before_debugging(kernel):
+    kernel.kernel_info()
+    info_reply = kernel.get_shell_msg(timeout=TIMEOUT)
+    supported_features = info_reply["content"]["supported_features"]
+    if debugpy:
+        assert "debugger" in supported_features
+    else:
+        assert "debugger" not in supported_features
+
+    info_reply = wait_for_debug_request(kernel, "debugInfo")
+    if debugpy:
+        assert info_reply["success"]
+        assert info_reply["body"]["isStarted"] is False
+    else:
+        assert info_reply == {}
+
+    code = (
+        "import sys\n"
+        "assert 'debugpy' not in sys.modules\n"
+        "assert 'pkg_resources' not in sys.modules\n"
+    )
+    msg_id = kernel.execute(code)
+    reply = get_reply(kernel, msg_id)
+    assert reply["content"]["status"] == "ok", reply["content"].get("traceback")
+
+    inspect_reply = wait_for_debug_request(kernel, "inspectVariables")
+    if debugpy:
+        assert inspect_reply["success"]
+    else:
+        assert inspect_reply == {}

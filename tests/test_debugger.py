@@ -716,3 +716,20 @@ def test_debugpy_not_imported_before_debugging(kernel):
         assert inspect_reply["success"]
     else:
         assert inspect_reply == {}
+
+
+def test_debugger_unavailable_without_pydevd(monkeypatch, tmp_path):
+    from importlib.machinery import ModuleSpec
+
+    from ipykernel.debugger import _check_debugpy_available
+
+    # debugpy 2 layout: the package is there, pydevd is not.
+    spec = ModuleSpec("debugpy", None, is_package=True)
+    spec.submodule_search_locations = [str(tmp_path)]
+    monkeypatch.setattr(
+        "importlib.util.find_spec", lambda name: spec if name == "debugpy" else None
+    )
+    assert not _check_debugpy_available()
+
+    (tmp_path / "_vendored" / "pydevd" / "_pydevd_bundle").mkdir(parents=True)
+    assert _check_debugpy_available()

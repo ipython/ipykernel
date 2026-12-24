@@ -25,11 +25,23 @@ from .compiler import get_file_name, get_tmp_directory, get_tmp_hash_seed
 
 
 def _check_debugpy_available() -> bool:
-    """Check if debugpy is importable without importing debugpy.server.api."""
+    """Check if debugpy and pydevd are present without importing them.
+
+    debugpy 2 no longer ships pydevd, which the debugger needs.
+    """
     try:
-        return importlib.util.find_spec("debugpy") is not None
+        spec = importlib.util.find_spec("debugpy")
+        if spec is None:
+            return False
+        # A debugpy without vendored pydevd can use a separate install.
+        if importlib.util.find_spec("_pydevd_bundle") is not None:
+            return True
     except (ImportError, ValueError):
         return False
+    return any(
+        Path(location, "_vendored", "pydevd", "_pydevd_bundle").is_dir()
+        for location in spec.submodule_search_locations or ()
+    )
 
 
 _is_debugpy_available = _check_debugpy_available()

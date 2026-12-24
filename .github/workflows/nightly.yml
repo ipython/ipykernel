@@ -14,6 +14,10 @@ permissions:
 jobs:
   build:
     runs-on: "ubuntu-latest"
+    permissions:
+      contents: read
+      # Lets the upload proxy verify which workflow is uploading
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -32,7 +36,7 @@ jobs:
           python -m pip install build
           python -m build
       - name: Upload wheel
-        uses: scientific-python/upload-nightly-action@5a74a2a4ec19d7ab8b5317c1cdd356c150d92cd0 # 0.6.6
+        uses: scientific-python/upload-nightly-action@954100217d629ac11ad3e344e7dfe6488395e72c # main
         with:
           artifacts_path: dist
-          anaconda_nightly_upload_token: ${{secrets.UPLOAD_TOKEN}}
+          use_trusted_publishing: true

@@ -687,16 +687,22 @@ f(2, 3)"""
 
 
 def test_debugpy_not_imported_before_debugging(kernel):
+    from ipykernel.debugger import _check_debugpy_available
+
+    # debugpy 2 can be installed without the pydevd that the debugger needs.
+    available = _check_debugpy_available()
+    if debugpy and Version(debugpy.__version__).major < 2:
+        assert available
     kernel.kernel_info()
     info_reply = kernel.get_shell_msg(timeout=TIMEOUT)
     supported_features = info_reply["content"]["supported_features"]
-    if debugpy:
+    if available:
         assert "debugger" in supported_features
     else:
         assert "debugger" not in supported_features
 
     info_reply = wait_for_debug_request(kernel, "debugInfo")
-    if debugpy:
+    if available:
         assert info_reply["success"]
         assert info_reply["body"]["isStarted"] is False
     else:
@@ -712,7 +718,7 @@ def test_debugpy_not_imported_before_debugging(kernel):
     assert reply["content"]["status"] == "ok", reply["content"].get("traceback")
 
     inspect_reply = wait_for_debug_request(kernel, "inspectVariables")
-    if debugpy:
+    if available:
         assert inspect_reply["success"]
     else:
         assert inspect_reply == {}

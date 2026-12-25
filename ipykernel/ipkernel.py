@@ -7,6 +7,7 @@ import builtins
 import getpass
 import os
 import signal
+import socket
 import sys
 import threading
 import typing as t
@@ -354,11 +355,55 @@ class IPythonKernel(KernelBase):
             # use add_callback for thread safety
             self.io_loop.add_callback(set_sigint_result)
 
+        loop = future.get_loop()
+        wakeup_reader: socket.socket | None = None
+        wakeup_writer: socket.socket | None = None
+
+        def drain_wakeup_fd(reader: socket.socket) -> None:
+            try:
+                reader.recv(4096)
+            except OSError:
+                pass
+
         # set the custom sigint handler during this context
         save_sigint = signal.signal(signal.SIGINT, handle_sigint)
         try:
+            # CPython only runs Python signal handlers when the main thread executes
+            # bytecode, so a loop parked in its selector (e.g. awaiting
+            # asyncio.sleep) would not run handle_sigint until something else woke
+            # it. A wakeup fd makes SIGINT wake the selector, as
+            # loop.add_signal_handler() does.
+            if hasattr(signal, "set_wakeup_fd"):
+                previous_wakeup_fd = signal.set_wakeup_fd(-1)
+                if previous_wakeup_fd == -1 and loop.is_running():
+                    try:
+                        wakeup_reader, wakeup_writer = socket.socketpair()
+                        wakeup_reader.setblocking(False)
+                        wakeup_writer.setblocking(False)
+                        loop.add_reader(wakeup_reader.fileno(), drain_wakeup_fd, wakeup_reader)
+                        signal.set_wakeup_fd(wakeup_writer.fileno(), warn_on_full_buffer=False)
+                    except (NotImplementedError, OSError, RuntimeError, ValueError):
+                        if wakeup_reader is not None:
+                            try:
+                                loop.remove_reader(wakeup_reader.fileno())
+                            except (NotImplementedError, RuntimeError, ValueError):
+                                pass
+                            wakeup_reader.close()
+                        if wakeup_writer is not None:
+                            wakeup_writer.close()
+                        wakeup_reader = wakeup_writer = None
+                else:
+                    signal.set_wakeup_fd(previous_wakeup_fd)
             yield
         finally:
+            if wakeup_reader is not None and wakeup_writer is not None:
+                try:
+                    loop.remove_reader(wakeup_reader.fileno())
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+                signal.set_wakeup_fd(-1)
+                wakeup_reader.close()
+                wakeup_writer.close()
             # restore the previous sigint handler
             signal.signal(signal.SIGINT, save_sigint)
 

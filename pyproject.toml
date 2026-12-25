@@ -19,7 +19,8 @@ classifiers = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "debugpy>=1.6.5",
+    # debugpy 2 no longer ships pydevd, which ipykernel.debugger imports (gh-1622)
+    "debugpy>=1.6.5,<2",
     "ipython>=7.23.1",
     "comm>=0.1.1",
     "traitlets>=5.4.0",

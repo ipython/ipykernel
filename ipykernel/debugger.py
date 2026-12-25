@@ -1,6 +1,7 @@
 """Debugger implementation for the IPython kernel."""
 
 import ast
+import importlib.util
 import os
 import re
 import stat
@@ -22,26 +23,55 @@ except ImportError:
 
 from .compiler import get_file_name, get_tmp_directory, get_tmp_hash_seed
 
-try:
-    # This import is required to have the next ones working...
-    from debugpy.server import api  # noqa: F401
 
-    from _pydevd_bundle import pydevd_frame_utils  # isort: skip
-    from _pydevd_bundle.pydevd_suspended_frames import (  # isort: skip
-        SuspendedFramesManager,
-        _FramesTracker,
+def _check_debugpy_available() -> bool:
+    """Check if debugpy and pydevd are present without importing them.
+
+    debugpy 2 no longer ships pydevd, which the debugger needs.
+    """
+    try:
+        spec = importlib.util.find_spec("debugpy")
+        if spec is None:
+            return False
+        # A debugpy without vendored pydevd can use a separate install.
+        if importlib.util.find_spec("_pydevd_bundle") is not None:
+            return True
+    except (ImportError, ValueError):
+        return False
+    return any(
+        Path(location, "_vendored", "pydevd", "_pydevd_bundle").is_dir()
+        for location in spec.submodule_search_locations or ()
     )
 
-    _is_debugpy_available = True
-except ImportError:
-    _is_debugpy_available = False
-except Exception as e:
-    # We cannot import the module where the DebuggerInitializationError
-    # is defined
-    if e.__class__.__name__ == "DebuggerInitializationError":
+
+_is_debugpy_available = _check_debugpy_available()
+
+
+def _import_debugpy() -> bool:
+    """Lazily import debugpy.server.api and pydevd helpers."""
+    global _is_debugpy_available  # noqa: PLW0603
+    try:
+        # This import is required to have the next ones working...
+        from debugpy.server import api  # noqa: F401
+
+        from _pydevd_bundle import pydevd_frame_utils  # noqa: F401  # isort: skip
+        from _pydevd_bundle.pydevd_suspended_frames import (  # noqa: F401  # isort: skip
+            SuspendedFramesManager,
+            _FramesTracker,
+        )
+
+        _is_debugpy_available = True
+    except ImportError:
         _is_debugpy_available = False
-    else:
-        raise
+    except Exception as e:
+        # We cannot import the module where the DebuggerInitializationError
+        # is defined
+        if e.__class__.__name__ == "DebuggerInitializationError":
+            _is_debugpy_available = False
+        else:
+            raise
+    return _is_debugpy_available
+
 
 if t.TYPE_CHECKING:
     from IPython.core.interactiveshell import InteractiveShell
@@ -85,6 +115,15 @@ class VariableExplorer:
 
     def __init__(self):
         """Initialize the explorer."""
+        if not _import_debugpy():
+            msg = "debugpy is not available"
+            raise ImportError(msg)
+
+        from _pydevd_bundle.pydevd_suspended_frames import (  # isort: skip
+            SuspendedFramesManager,
+            _FramesTracker,
+        )
+
         self.suspended_frame_manager = SuspendedFramesManager()
         self.py_db = _DummyPyDB()
         self.tracker = _FramesTracker(self.suspended_frame_manager, self.py_db)
@@ -92,6 +131,8 @@ class VariableExplorer:
 
     def track(self):
         """Start tracking."""
+        from _pydevd_bundle import pydevd_frame_utils
+
         var = t.cast("InteractiveShell", get_ipython()).user_ns
         self.frame = _FakeFrame(_FakeCode("<module>", get_file_name("sys._getframe()")), var, var)
         self.tracker.track("thread1", pydevd_frame_utils.create_frames_list_from_frame(self.frame))
@@ -382,7 +423,19 @@ class Debugger:
         self.debugpy_port = 0
         self.endpoint = None
 
-        self.variable_explorer = VariableExplorer()
+        self._variable_explorer: VariableExplorer | None = None
+
+    @property
+    def variable_explorer(self):
+        """Get the variable explorer."""
+        if self._variable_explorer is None:
+            self._variable_explorer = VariableExplorer()
+        return self._variable_explorer
+
+    @variable_explorer.setter
+    def variable_explorer(self, value):
+        """Set the variable explorer."""
+        self._variable_explorer = value
 
     def _handle_event(self, msg):
         if msg["event"] == "stopped":
@@ -638,13 +691,14 @@ class Debugger:
 
     async def inspectVariables(self, message):
         """Handle an inspect variables message."""
-        self.variable_explorer.untrack_all()
+        if self._variable_explorer is not None:
+            self._variable_explorer.untrack_all()
         # looks like the implementation of untrack_all in ptvsd
         # destroys objects we nee din track. We have no choice but
         # reinstantiate the object
-        self.variable_explorer = VariableExplorer()
-        self.variable_explorer.track()
-        variables = self.variable_explorer.get_children_variables()
+        self._variable_explorer = VariableExplorer()
+        self._variable_explorer.track()
+        variables = self._variable_explorer.get_children_variables()
         return self._build_variables_response(message, variables)
 
     async def richInspectVariables(self, message):
@@ -750,6 +804,9 @@ class Debugger:
 
     async def process_request(self, message):
         """Process a request."""
+        if message["command"] not in ("debugInfo", "modules") and not _import_debugpy():
+            return {}
+
         reply = {}
 
         if message["command"] == "initialize":

@@ -684,3 +684,58 @@ f(2, 3)"""
     assert execution_states.count("busy") == 4
     assert execution_states.count("idle") == 4
     assert execution_states == ["busy", "idle"] * 4
+
+
+def test_debugpy_not_imported_before_debugging(kernel):
+    from ipykernel.debugger import _check_debugpy_available
+
+    # debugpy 2 can be installed without the pydevd that the debugger needs.
+    available = _check_debugpy_available()
+    if debugpy and Version(debugpy.__version__).major < 2:
+        assert available
+    kernel.kernel_info()
+    info_reply = kernel.get_shell_msg(timeout=TIMEOUT)
+    supported_features = info_reply["content"]["supported_features"]
+    if available:
+        assert "debugger" in supported_features
+    else:
+        assert "debugger" not in supported_features
+
+    info_reply = wait_for_debug_request(kernel, "debugInfo")
+    if available:
+        assert info_reply["success"]
+        assert info_reply["body"]["isStarted"] is False
+    else:
+        assert info_reply == {}
+
+    code = (
+        "import sys\n"
+        "assert 'debugpy' not in sys.modules\n"
+        "assert 'pkg_resources' not in sys.modules\n"
+    )
+    msg_id = kernel.execute(code)
+    reply = get_reply(kernel, msg_id)
+    assert reply["content"]["status"] == "ok", reply["content"].get("traceback")
+
+    inspect_reply = wait_for_debug_request(kernel, "inspectVariables")
+    if available:
+        assert inspect_reply["success"]
+    else:
+        assert inspect_reply == {}
+
+
+def test_debugger_unavailable_without_pydevd(monkeypatch, tmp_path):
+    from importlib.machinery import ModuleSpec
+
+    from ipykernel.debugger import _check_debugpy_available
+
+    # debugpy 2 layout: the package is there, pydevd is not.
+    spec = ModuleSpec("debugpy", None, is_package=True)
+    spec.submodule_search_locations = [str(tmp_path)]
+    monkeypatch.setattr(
+        "importlib.util.find_spec", lambda name: spec if name == "debugpy" else None
+    )
+    assert not _check_debugpy_available()
+
+    (tmp_path / "_vendored" / "pydevd" / "_pydevd_bundle").mkdir(parents=True)
+    assert _check_debugpy_available()

@@ -104,6 +104,28 @@ async def test_direct_debug_request(kernel):
     assert reply["header"]["msg_type"] == "debug_reply"
 
 
+@pytest.mark.parametrize("failure", ["raise", "not serializable"])
+async def test_direct_debug_request_error(kernel, monkeypatch, caplog, failure):
+    async def do_debug_request(msg):
+        if failure == "raise":
+            msg = "oops"
+            raise RuntimeError(msg)
+        return {"body": object()}
+
+    monkeypatch.setattr(kernel, "do_debug_request", do_debug_request)
+    reply = await kernel.test_control_message(
+        "debug_request", {"type": "request", "seq": 7, "command": "variables"}
+    )
+    assert reply["header"]["msg_type"] == "debug_reply"
+    content = reply["content"]
+    assert content["type"] == "response"
+    assert content["request_seq"] == 7
+    assert content["command"] == "variables"
+    assert content["success"] is False
+    assert content["message"]
+    assert "Exception in debug request" in caplog.text
+
+
 async def test_deprecated_features(kernel):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)

@@ -1196,19 +1196,33 @@ class Kernel(SingletonConfigurable):
         if not self.session:
             return
         content = parent["content"]
-        reply_content = self.do_debug_request(content)
-        if inspect.isawaitable(reply_content):
-            reply_content = await reply_content
-        else:
-            warnings.warn(  # type:ignore[unreachable]
-                _AWAITABLE_MESSAGE.format(
-                    func_name="do_debug_request", target=self.do_debug_request
-                ),
-                PendingDeprecationWarning,
-                stacklevel=1,
-            )
-        reply_content = json_clean(reply_content)
-        reply_msg = self.session.send(stream, "debug_reply", reply_content, parent, ident)
+        try:
+            reply_content = self.do_debug_request(content)
+            if inspect.isawaitable(reply_content):
+                reply_content = await reply_content
+            else:
+                warnings.warn(  # type:ignore[unreachable]
+                    _AWAITABLE_MESSAGE.format(
+                        func_name="do_debug_request", target=self.do_debug_request
+                    ),
+                    PendingDeprecationWarning,
+                    stacklevel=1,
+                )
+            reply_content = json_clean(reply_content)
+            reply_msg = self.session.send(stream, "debug_reply", reply_content, parent, ident)
+        except Exception as e:
+            # Always reply, otherwise the client waits forever. The session
+            # serializes the content before it sends anything.
+            self.log.error("Exception in debug request handler:", exc_info=True)  # noqa: G201
+            error_content = {
+                "seq": content.get("seq"),
+                "type": "response",
+                "request_seq": content.get("seq"),
+                "success": False,
+                "command": content.get("command"),
+                "message": f"{type(e).__name__}: {e}",
+            }
+            reply_msg = self.session.send(stream, "debug_reply", error_content, parent, ident)
         self.log.debug("%s", reply_msg)
 
     def get_process_metric_value(self, process, name, attribute=None):

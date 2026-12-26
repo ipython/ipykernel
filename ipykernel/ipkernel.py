@@ -256,7 +256,12 @@ class IPythonKernel(KernelBase):
         """
         super().set_parent(ident, parent, channel)
         if channel == "shell" and self.shell:
-            self.shell.set_parent(parent)
+            if self._in_subshell_thread() and hasattr(self.shell, "set_thread_parent"):
+                # only set the parent for the subshell thread, keep the global
+                # fallback used by the main shell's threads unchanged
+                self.shell.set_thread_parent(parent)
+            else:
+                self.shell.set_parent(parent)
 
     def init_metadata(self, parent):
         """Initialize metadata.

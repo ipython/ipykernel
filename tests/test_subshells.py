@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import platform
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from queue import Empty
 
 import pytest
@@ -493,3 +493,51 @@ def test_comm_close_on_deleted_subshell():
         kc.shell_channel.send(msg)
 
         wait_for_idle(kc, msg["header"]["msg_id"])
+
+
+def test_subshell_request_does_not_reparent_main_shell_thread_output():
+    # A thread started by a main-shell cell has no parent of its own, so its output
+    # falls back to the most recent main-shell request. A request handled on a
+    # subshell must not change that fallback (#1603).
+    with new_kernel() as kc:
+        subshell_id = create_subshell_helper(kc)["subshell_id"]
+        flush_channels(kc)
+
+        main_msg = execute_request(
+            kc,
+            """import threading
+start_thread = threading.Event()
+thread_done = threading.Event()
+def target():
+    start_thread.wait()
+    print(get_ipython().kernel.get_parent()["header"]["msg_id"], flush=True)
+    thread_done.set()
+threading.Thread(target=target).start()
+""",
+            None,
+        )
+        main_msg_id = main_msg["header"]["msg_id"]
+        wait_for_idle(kc, main_msg_id)
+
+        # The thread prints while the subshell request is being handled.
+        sub_msg = execute_request(
+            kc, f"start_thread.set(); assert thread_done.wait({TIMEOUT})", subshell_id
+        )
+        sub_msg_id = sub_msg["header"]["msg_id"]
+        stdout: defaultdict[str, str] = defaultdict(str)
+        while True:
+            msg = kc.get_iopub_msg(timeout=TIMEOUT)
+            parent_id = msg["parent_header"].get("msg_id")
+            if msg["msg_type"] == "stream":
+                stdout[parent_id] += msg["content"]["text"]
+            elif msg["msg_type"] == "error":
+                pytest.fail("\n".join(msg["content"]["traceback"]))
+            elif (
+                msg["msg_type"] == "status"
+                and msg["content"]["execution_state"] == "idle"
+                and parent_id == sub_msg_id
+            ):
+                break
+
+        assert dict(stdout) == {main_msg_id: main_msg_id + "\n"}
+        delete_subshell_helper(kc, subshell_id)

@@ -107,7 +107,16 @@ class Heartbeat(Thread):
     def run(self):
         """Run the heartbeat thread."""
         self.name = "Heartbeat"
-        self.socket = self.context.socket(zmq.ROUTER)
+        # The context can be terminated before this thread has finished
+        # starting, e.g. when the kernel closes right after starting the
+        # heartbeat. That's a normal shutdown, not an error.
+        try:
+            self.socket = self.context.socket(zmq.ROUTER)
+        except zmq.ZMQError as e:
+            # ETERM while it's being terminated, ENOTSUP once it's done
+            if e.errno == zmq.ETERM or self.context.closed:
+                return
+            raise
         self.socket.linger = 1000
         if self._curve_secretkey is not None:
             self.socket.curve_secretkey = self._curve_secretkey
@@ -115,6 +124,9 @@ class Heartbeat(Thread):
             self.socket.curve_server = True
         try:
             self._bind_socket()
+        except zmq.ContextTerminated:
+            self.socket.close()
+            return
         except Exception:
             self.socket.close()
             raise

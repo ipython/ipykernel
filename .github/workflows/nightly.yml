@@ -36,7 +36,7 @@ jobs:
           python -m pip install build
           python -m build
       - name: Upload wheel
-        uses: scientific-python/upload-nightly-action@954100217d629ac11ad3e344e7dfe6488395e72c # main
+        uses: scientific-python/upload-nightly-action@4a5a523594d62cf451f2822a111dd4e7e03bd801 # main
         with:
           artifacts_path: dist
           use_trusted_publishing: true

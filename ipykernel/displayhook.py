@@ -96,7 +96,6 @@ class ZMQShellDisplayHook(DisplayHook):
     pub_socket = Any(allow_none=True)
     _parent_header: ContextVar[tuple[int, dict[str, Any]]]
     _thread_local = Any()
-    msg: dict[str, t.Any] | None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -113,6 +112,15 @@ class ZMQShellDisplayHook(DisplayHook):
         if not hasattr(self._thread_local, "hooks"):
             self._thread_local.hooks = []
         return self._thread_local.hooks
+
+    @property
+    def msg(self) -> dict[str, t.Any] | None:
+        """Pending execute_result message for the calling thread."""
+        return getattr(self._thread_local, "msg", None)
+
+    @msg.setter
+    def msg(self, value: dict[str, t.Any] | None) -> None:
+        self._thread_local.msg = value
 
     def register_hook(self, hook):
         """Register a transform hook on the execute_result message.

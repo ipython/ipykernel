@@ -493,3 +493,110 @@ def test_comm_close_on_deleted_subshell():
         kc.shell_channel.send(msg)
 
         wait_for_idle(kc, msg["header"]["msg_id"])
+
+
+VALUE_SETUP = """
+import threading
+
+class Value:
+    def __init__(self, text, started, wait_for):
+        self.text, self.started, self.wait_for = text, started, wait_for
+
+    def __repr__(self):
+        self.started.set()
+        self.wait_for.wait(10)
+        return self.text
+"""
+
+
+def collect_execute_results_until_idle(
+    kc: BlockingKernelClient,
+    values: dict[str, list[str]],
+    idle: set[str],
+    stop_ids: set[str],
+    timeout: float = TIMEOUT,
+):
+    """Collect execute_result payloads until every request in stop_ids is idle."""
+    while not stop_ids <= idle:
+        msg = kc.get_iopub_msg(timeout=timeout)
+        parent = msg["parent_header"].get("msg_id")
+        if parent not in values:
+            continue
+        if msg["msg_type"] == "execute_result":
+            values[parent].append(msg["content"]["data"]["text/plain"])
+        if msg["msg_type"] == "status" and msg["content"].get("execution_state") == "idle":
+            idle.add(parent)
+
+
+def test_concurrent_main_and_subshell_execute_result():
+    """A main-shell cell and a concurrent subshell cell keep their own execute_result."""
+    with new_kernel() as kc:
+        subshell_id = create_subshell_helper(kc)["subshell_id"]
+        execute_request_subshell_id(
+            kc,
+            VALUE_SETUP
+            + "\ncell_started, console_started, cell_done = (threading.Event() for _ in range(3))\n",
+            None,
+        )
+        flush_channels(kc)
+
+        cell = execute_request(
+            kc, "Value('value of the cell', cell_started, console_started)", None
+        )
+        console = execute_request(
+            kc,
+            "cell_started.wait(10)\nValue('value of the console', console_started, cell_done)",
+            subshell_id,
+        )
+        cell_id = cell["header"]["msg_id"]
+        console_id = console["header"]["msg_id"]
+        values: dict[str, list[str]] = {cell_id: [], console_id: []}
+        idle: set[str] = set()
+
+        collect_execute_results_until_idle(kc, values, idle, {cell_id})
+        done = execute_request(kc, "cell_done.set()", None)
+        done_id = done["header"]["msg_id"]
+        values[done_id] = []
+        collect_execute_results_until_idle(kc, values, idle, {console_id, done_id})
+
+        delete_subshell_helper(kc, subshell_id)
+        assert values[cell_id] == ["value of the cell"]
+        assert values[console_id] == ["value of the console"]
+
+
+def test_concurrent_two_subshell_execute_result():
+    """Two concurrent subshell cells keep their own execute_result."""
+    with new_kernel() as kc:
+        first_id = create_subshell_helper(kc)["subshell_id"]
+        second_id = create_subshell_helper(kc)["subshell_id"]
+        execute_request_subshell_id(
+            kc,
+            VALUE_SETUP
+            + "\nfirst_started, second_started, first_done = (threading.Event() for _ in range(3))\n",
+            None,
+        )
+        flush_channels(kc)
+
+        first = execute_request(
+            kc, "Value('value of the first', first_started, second_started)", first_id
+        )
+        second = execute_request(
+            kc,
+            "first_started.wait(10)\nValue('value of the second', second_started, first_done)",
+            second_id,
+        )
+        first_msg_id = first["header"]["msg_id"]
+        second_msg_id = second["header"]["msg_id"]
+        values: dict[str, list[str]] = {first_msg_id: [], second_msg_id: []}
+        idle: set[str] = set()
+
+        collect_execute_results_until_idle(kc, values, idle, {first_msg_id})
+        done = execute_request(kc, "first_done.set()", None)
+        done_id = done["header"]["msg_id"]
+        values[done_id] = []
+        collect_execute_results_until_idle(kc, values, idle, {second_msg_id, done_id})
+
+        delete_subshell_helper(kc, first_id)
+        delete_subshell_helper(kc, second_id)
+        assert values[first_msg_id] == ["value of the first"]
+        assert values[second_msg_id] == ["value of the second"]

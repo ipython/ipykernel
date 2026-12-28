@@ -5,7 +5,7 @@
 
 import unittest
 from queue import Queue
-from threading import Thread
+from threading import Event, Thread
 
 import zmq
 from IPython.core.interactiveshell import InteractiveShell
@@ -201,6 +201,67 @@ class ZMQShellDisplayHookTests(unittest.TestCase):
         assert hook.call_count == 0
         assert self.session.send_count == 0
         assert self.disp.msg is None
+
+    def test_concurrent_threads_keep_separate_messages(self):
+        """Two threads sharing one hook must not swap pending execute_result messages."""
+        sent: list[dict] = []
+        original_send = self.session.send
+
+        def capture_send(*args, **kwargs):
+            if len(args) >= 2:
+                sent.append(args[1])
+            return original_send(*args, **kwargs)
+
+        self.session.send = capture_send
+
+        started_a = Event()
+        started_b = Event()
+        finished_a = Event()
+        errors: list[BaseException] = []
+
+        def run_a():
+            try:
+                self.disp.parent_header = {"msg_id": "parent-a"}
+                self.disp.start_displayhook()
+                started_a.set()
+                assert started_b.wait(10)
+                self.disp.write_format_data({"text/plain": "value-a"}, {})
+                self.disp.finish_displayhook()
+                assert self.disp.msg is None
+                finished_a.set()
+            except Exception as exc:
+                errors.append(exc)
+                started_a.set()
+                finished_a.set()
+
+        def run_b():
+            try:
+                assert started_a.wait(10)
+                self.disp.parent_header = {"msg_id": "parent-b"}
+                self.disp.start_displayhook()
+                started_b.set()
+                assert finished_a.wait(10)
+                self.disp.write_format_data({"text/plain": "value-b"}, {})
+                self.disp.finish_displayhook()
+                assert self.disp.msg is None
+            except Exception as exc:
+                errors.append(exc)
+                started_b.set()
+
+        thread_a = Thread(target=run_a)
+        thread_b = Thread(target=run_b)
+        thread_a.start()
+        thread_b.start()
+        thread_a.join(timeout=15)
+        thread_b.join(timeout=15)
+
+        assert not thread_a.is_alive()
+        assert not thread_b.is_alive()
+        assert errors == []
+        payloads = {
+            msg["parent_header"]["msg_id"]: msg["content"]["data"]["text/plain"] for msg in sent
+        }
+        assert payloads == {"parent-a": "value-a", "parent-b": "value-b"}
 
 
 if __name__ == "__main__":

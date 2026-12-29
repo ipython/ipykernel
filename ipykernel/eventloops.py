@@ -3,10 +3,16 @@
 # Copyright (c) IPython Development Team.
 # Distributed under the terms of the Modified BSD License.
 
+from __future__ import annotations
+
 import os
 import platform
 import sys
 from functools import partial
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import asyncio
 
 import zmq
 from packaging.version import Version as V
@@ -469,24 +475,37 @@ def loop_asyncio(kernel):
         break
 
 
+_background_tasks: set[asyncio.Task[None]] = set()
+
+
 @loop_asyncio.exit
 def loop_asyncio_exit(kernel):
     """Exit hook for asyncio"""
     import asyncio
 
-    loop = asyncio.get_event_loop()
+    try:
+        loop = asyncio.get_event_loop()
+    except RuntimeError:
+        return
 
     async def close_loop():
-        if hasattr(loop, "shutdown_asyncgens"):
-            yield loop.shutdown_asyncgens()
-        loop._should_close = True  # type:ignore[attr-defined]
-        loop.stop()
+        try:
+            if hasattr(loop, "shutdown_asyncgens"):
+                await loop.shutdown_asyncgens()
+        finally:
+            loop._should_close = True  # type:ignore[attr-defined]
+            loop.call_soon(loop.stop)
 
     if loop.is_running():
-        close_loop()
+        if getattr(loop, "_should_close", False):
+            return
+        loop._should_close = True  # type:ignore[attr-defined]
+        task = loop.create_task(close_loop())
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
 
     elif not loop.is_closed():
-        loop.run_until_complete(close_loop)  # type:ignore[arg-type]
+        loop.run_until_complete(close_loop())
         loop.close()
 
 

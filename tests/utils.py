@@ -203,6 +203,19 @@ def assemble_output(get_msg, timeout=1, parent_msg_id: str | None = None, raise_
     return stdout, stderr
 
 
+def wait_for_stream(kc, name, timeout=20):
+    """Return the text of the next ``name`` stream message, or "" after ``timeout`` seconds."""
+    deadline = time() + timeout
+    while time() < deadline:
+        try:
+            msg = kc.get_iopub_msg(timeout=0.5)
+        except Empty:
+            continue
+        if msg["msg_type"] == "stream" and msg["content"]["name"] == name:
+            return msg["content"]["text"]
+    return ""
+
+
 def wait_for_idle(kc, parent_msg_id: str | None = None):
     while True:
         msg = kc.get_iopub_msg(timeout=1)

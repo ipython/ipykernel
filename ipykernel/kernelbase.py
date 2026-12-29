@@ -57,6 +57,7 @@ from zmq.eventloop.zmqstream import ZMQStream
 
 from ipykernel.jsonutil import json_clean
 
+from ._interrupt import ForcedInterrupt
 from ._version import kernel_protocol_version
 from .iostream import OutStream
 from .subshell_manager import UnknownSubshellError
@@ -508,9 +509,9 @@ class Kernel(SingletonConfigurable):
                     await result
             except Exception:
                 self.log.error("Exception in message handler:", exc_info=True)  # noqa: G201
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, ForcedInterrupt) as e:
                 # Ctrl-c shouldn't crash the kernel here.
-                self.log.error("KeyboardInterrupt caught in kernel.")
+                self.log.error("%s caught in kernel.", type(e).__name__)
             finally:
                 if not concurrent:
                     try:

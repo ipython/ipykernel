@@ -1591,6 +1591,24 @@ class Kernel(SingletonConfigurable):
             except _NO_SUCH_PROCESS:
                 pass
 
+    @staticmethod
+    def _multiprocessing_resource_tracker_pid():
+        """Return the PID of the multiprocessing resource tracker, if any.
+
+        The tracker is spawned the first time a synchronization primitive is
+        created under the ``forkserver`` or ``spawn`` start methods (the
+        default on Linux from Python 3.14). It installs handlers that ignore
+        SIGINT and SIGTERM and only exits when every copy of the write end
+        of its control pipe is closed, so it cannot be terminated by the
+        shutdown loop below: multiprocessing children inherit a copy of that
+        write end and do not release it until they themselves exit. The
+        tracker exits on its own once the kernel closes its end of the pipe
+        at interpreter exit, so the shutdown loop can simply ignore it.
+        """
+        tracker_module = sys.modules.get("multiprocessing.resource_tracker")
+        tracker = getattr(tracker_module, "_resource_tracker", None)
+        return getattr(tracker, "_pid", None)
+
     def _process_children(self):
         """Retrieve child processes in the kernel's process group
 
@@ -1599,6 +1617,9 @@ class Kernel(SingletonConfigurable):
         - including all children that may have forked-off a new group
         - counting zombies as live, since they will not react to signals
           and no one in this class calls waitpid on them
+        - the multiprocessing resource tracker, which ignores SIGTERM and
+          only exits when the kernel closes its control pipe at interpreter
+          exit (see :meth:`_multiprocessing_resource_tracker_pid`)
         """
         psutil = _get_psutil()
         if psutil is None:
@@ -1606,8 +1627,11 @@ class Kernel(SingletonConfigurable):
 
         kernel_process = psutil.Process()
         all_children = kernel_process.children(recursive=True)
+        tracker_pid = self._multiprocessing_resource_tracker_pid()
         alive_children = []
         for child in all_children:
+            if child.pid == tracker_pid:
+                continue
             try:
                 if child.status() == psutil.STATUS_ZOMBIE:
                     continue
@@ -1629,38 +1653,11 @@ class Kernel(SingletonConfigurable):
                     process_group_children.append(child)
         return process_group_children
 
-    def _stop_multiprocessing_resource_tracker(self):
-        """Stop the multiprocessing resource tracker child, if one is running.
-
-        The tracker is spawned the first time a synchronization primitive is
-        created under the ``forkserver`` or ``spawn`` start methods (the
-        default on Linux from Python 3.14). It installs handlers that ignore
-        SIGINT and SIGTERM and only exits when its control pipe is closed,
-        so sending it signals from the shutdown loop does nothing until the
-        full SIGTERM schedule times out. multiprocessing itself stops the
-        tracker on interpreter exit by closing that pipe; doing the same thing
-        explicitly before we signal children lets the kernel shut down
-        promptly instead of waiting out the schedule.
-        """
-        try:
-            from multiprocessing.resource_tracker import _resource_tracker
-        except ImportError:
-            return
-        try:
-            _resource_tracker._stop()
-        except Exception:
-            self.log.debug("Could not stop multiprocessing resource tracker", exc_info=True)
-
     async def _progressively_terminate_all_children(self):
         sleeps = (0.01, 0.03, 0.1, 0.3, 1, 3, 10)
         if not self._process_children():
             self.log.debug("Kernel has no children.")
             return
-
-        # The multiprocessing resource tracker ignores SIGTERM, so unless we
-        # stop it explicitly the SIGTERM schedule below runs to the end before
-        # we fall through to SIGKILL.
-        self._stop_multiprocessing_resource_tracker()
 
         for signum in (SIGTERM, SIGKILL):
             for delay in sleeps:

@@ -696,6 +696,81 @@ def test_shutdown_fast_with_multiprocessing_resource_tracker():
         assert time.monotonic() - t0 < 10
 
 
+@pytest.mark.skipif(
+    platform.python_implementation() == "PyPy",
+    reason="does not work on PyPy",
+)
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="POSIX-only: zombie status is not reported on Windows",
+)
+def test_shutdown_fast_with_unreaped_child():
+    """Graceful shutdown returns promptly when the kernel has an unreaped child.
+
+    ``_process_children`` uses psutil's recursive ``children()``, which lists
+    zombies alongside live processes. Nothing in :class:`Kernel` calls
+    :func:`os.waitpid`, so a child that exited on its own without being
+    waited for stays in the list after SIGTERM, keeping the loop running
+    through its full schedule even though nothing is left to signal. The
+    fix filters zombies out of the list.
+    """
+    with new_kernel() as kc:
+        km = kc.parent
+        execute(
+            "import subprocess; p = subprocess.Popen(['true'])",
+            kc=kc,
+        )
+        wait_for_idle(kc)
+        # Let the subprocess exit so it becomes a zombie.
+        time.sleep(0.5)
+        km.shutdown_wait_time = 60
+        t0 = time.monotonic()
+        km.shutdown_kernel(now=False)
+        assert time.monotonic() - t0 < 10
+
+
+@pytest.mark.skipif(
+    platform.python_implementation() == "PyPy",
+    reason="does not work on PyPy",
+)
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="multiprocessing resource tracker is POSIX-only",
+)
+def test_shutdown_fast_with_multiprocessing_process_holding_tracker():
+    """Graceful shutdown returns promptly when a child holds the tracker pipe.
+
+    Multiprocessing children inherit a copy of the write end of the resource
+    tracker's control pipe. The earlier version of the fix called
+    ``_resource_tracker._stop()`` before signalling children, which closes
+    the kernel's end of the pipe and then blocks in ``os.waitpid`` without a
+    timeout; while any surviving child still holds a copy of the write end,
+    the tracker never exits and the shutdown deadlocks. Skipping the tracker
+    in ``_process_children`` instead sidesteps the deadlock and lets
+    ``jupyter_client``'s ``shutdown_wait_time`` window apply as intended.
+    """
+    with new_kernel() as kc:
+        km = kc.parent
+        execute(
+            "import multiprocessing, signal, time\n"
+            "ctx = multiprocessing.get_context('fork')\n"
+            "lock = multiprocessing.get_context('forkserver').Lock()\n"
+            "def _work():\n"
+            "    signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "    time.sleep(600)\n"
+            "p = ctx.Process(target=_work)\n"
+            "p.start()",
+            kc=kc,
+        )
+        wait_for_idle(kc)
+        km.shutdown_wait_time = 60
+        t0 = time.monotonic()
+        km.shutdown_kernel(now=False)
+        # Without the fix (either the old _stop() approach or the pre-fix
+        # main) this stays blocked past 14s / past 60s.
+        assert time.monotonic() - t0 < 15
+
+
 def test_interrupt_during_input():
     """
     The kernel exits after being interrupted while waiting in input().

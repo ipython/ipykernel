@@ -1591,12 +1591,35 @@ class Kernel(SingletonConfigurable):
             except _NO_SUCH_PROCESS:
                 pass
 
+    @staticmethod
+    def _multiprocessing_resource_tracker_pid():
+        """Return the PID of the multiprocessing resource tracker, if any.
+
+        The tracker is spawned the first time a synchronization primitive is
+        created under the ``forkserver`` or ``spawn`` start methods (the
+        default on Linux from Python 3.14). It installs handlers that ignore
+        SIGINT and SIGTERM and only exits when every copy of the write end
+        of its control pipe is closed, so it cannot be terminated by the
+        shutdown loop below: multiprocessing children inherit a copy of that
+        write end and do not release it until they themselves exit. The
+        tracker exits on its own once the kernel closes its end of the pipe
+        at interpreter exit, so the shutdown loop can simply ignore it.
+        """
+        tracker_module = sys.modules.get("multiprocessing.resource_tracker")
+        tracker = getattr(tracker_module, "_resource_tracker", None)
+        return getattr(tracker, "_pid", None)
+
     def _process_children(self):
         """Retrieve child processes in the kernel's process group
 
         Avoids:
         - including parents and self with killpg
         - including all children that may have forked-off a new group
+        - counting zombies as live, since they will not react to signals
+          and no one in this class calls waitpid on them
+        - the multiprocessing resource tracker, which ignores SIGTERM and
+          only exits when the kernel closes its control pipe at interpreter
+          exit (see :meth:`_multiprocessing_resource_tracker_pid`)
         """
         psutil = _get_psutil()
         if psutil is None:
@@ -1604,6 +1627,18 @@ class Kernel(SingletonConfigurable):
 
         kernel_process = psutil.Process()
         all_children = kernel_process.children(recursive=True)
+        tracker_pid = self._multiprocessing_resource_tracker_pid()
+        alive_children = []
+        for child in all_children:
+            if child.pid == tracker_pid:
+                continue
+            try:
+                if child.status() == psutil.STATUS_ZOMBIE:
+                    continue
+            except _NO_SUCH_PROCESS:
+                continue
+            alive_children.append(child)
+        all_children = alive_children
         if os.name == "nt":
             return all_children
         kernel_pgid = os.getpgrp()

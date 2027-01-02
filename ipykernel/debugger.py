@@ -110,30 +110,33 @@ class VariableExplorer:
 
 
 class DebugpyMessageQueue:
-    """A debugpy message queue."""
+    """A debugpy message queue.
 
-    HEADER = "Content-Length: "
-    HEADER_LENGTH = 16
-    SEPARATOR = "\r\n\r\n"
-    SEPARATOR_LENGTH = 4
+    Frames are buffered as bytes: the DAP ``Content-Length`` header counts
+    bytes, not characters, and a TCP chunk may split a multi-byte UTF-8
+    character (or the header itself) at any point.
+    """
+
+    HEADER = b"Content-Length:"
+    SEPARATOR = b"\r\n\r\n"
+    # A header block is a couple of short lines; anything much longer without
+    # a separator is not a DAP header and is discarded so it cannot wedge
+    # the queue or grow the buffer without bound.
+    MAX_HEADER_SIZE = 8192
 
     def __init__(self, event_callback, log):
         """Init the queue."""
-        self.tcp_buffer = ""
-        self._reset_tcp_pos()
+        self.tcp_buffer = b""
         self.event_callback = event_callback
         self.message_queue: Queue[t.Any] = Queue()
         self.log = log
 
-    def _reset_tcp_pos(self):
-        self.header_pos = -1
-        self.separator_pos = -1
-        self.message_size = 0
-        self.message_pos = -1
-
     def _put_message(self, raw_msg):
         self.log.debug("QUEUE - _put_message:")
         msg = t.cast(dict[str, t.Any], jsonapi.loads(raw_msg))
+        if not isinstance(msg, dict) or "type" not in msg:
+            self.log.error("QUEUE - discarding malformed debugpy message: %r", raw_msg)
+            return
         if msg["type"] == "event":
             self.log.debug("QUEUE - received event:")
             self.log.debug(msg)
@@ -143,52 +146,67 @@ class DebugpyMessageQueue:
             self.log.debug(msg)
             self.message_queue.put_nowait(msg)
 
+    @staticmethod
+    def _content_length(header_block):
+        """Return the Content-Length value of a header block, or None."""
+        for line in header_block.split(b"\r\n"):
+            name, sep, value = line.partition(b":")
+            if sep and name.strip().lower() == b"content-length":
+                try:
+                    size = int(value.strip())
+                except ValueError:
+                    return None
+                return size if size >= 0 else None
+        return None
+
     def put_tcp_frame(self, frame):
         """Put a tcp frame in the queue."""
+        if isinstance(frame, str):
+            frame = frame.encode("utf-8")
         self.tcp_buffer += frame
 
         self.log.debug("QUEUE - received frame")
         while True:
-            # Finds header
-            if self.header_pos == -1:
-                self.header_pos = self.tcp_buffer.find(DebugpyMessageQueue.HEADER)
-            if self.header_pos == -1:
+            header_pos = self.tcp_buffer.find(DebugpyMessageQueue.HEADER)
+            if header_pos == -1:
+                # Keep only a possible partial header at the end of the buffer.
+                keep = len(DebugpyMessageQueue.HEADER) - 1
+                self.tcp_buffer = self.tcp_buffer[-keep:] if keep else b""
+                return
+            if header_pos:
+                self.tcp_buffer = self.tcp_buffer[header_pos:]
+
+            separator_pos = self.tcp_buffer.find(DebugpyMessageQueue.SEPARATOR)
+            if separator_pos == -1:
+                if len(self.tcp_buffer) > DebugpyMessageQueue.MAX_HEADER_SIZE:
+                    self.log.error("QUEUE - discarding oversized debugpy header")
+                    self.tcp_buffer = self.tcp_buffer[len(DebugpyMessageQueue.HEADER) :]
+                    continue
                 return
 
-            self.log.debug("QUEUE - found header at pos %i", self.header_pos)
+            message_pos = separator_pos + len(DebugpyMessageQueue.SEPARATOR)
+            message_size = self._content_length(self.tcp_buffer[:separator_pos])
+            if message_size is None:
+                # Discard only this header block; a following well-formed
+                # message must still be delivered.
+                self.log.error(
+                    "QUEUE - discarding debugpy header without a valid Content-Length: %r",
+                    self.tcp_buffer[:separator_pos],
+                )
+                self.tcp_buffer = self.tcp_buffer[message_pos:]
+                continue
 
-            # Finds separator
-            if self.separator_pos == -1:
-                hint = self.header_pos + DebugpyMessageQueue.HEADER_LENGTH
-                self.separator_pos = self.tcp_buffer.find(DebugpyMessageQueue.SEPARATOR, hint)
-            if self.separator_pos == -1:
+            if len(self.tcp_buffer) - message_pos < message_size:
                 return
 
-            self.log.debug("QUEUE - found separator at pos %i", self.separator_pos)
-
-            if self.message_pos == -1:
-                size_pos = self.header_pos + DebugpyMessageQueue.HEADER_LENGTH
-                self.message_pos = self.separator_pos + DebugpyMessageQueue.SEPARATOR_LENGTH
-                self.message_size = int(self.tcp_buffer[size_pos : self.separator_pos])
-
-            self.log.debug("QUEUE - found message at pos %i", self.message_pos)
-            self.log.debug("QUEUE - message size is %i", self.message_size)
-
-            if len(self.tcp_buffer) - self.message_pos < self.message_size:
-                return
-
-            self._put_message(
-                self.tcp_buffer[self.message_pos : self.message_pos + self.message_size]
-            )
-            if len(self.tcp_buffer) - self.message_pos == self.message_size:
-                self.log.debug("QUEUE - resetting tcp_buffer")
-                self.tcp_buffer = ""
-                self._reset_tcp_pos()
-                return
-
-            self.tcp_buffer = self.tcp_buffer[self.message_pos + self.message_size :]
-            self.log.debug("QUEUE - slicing tcp_buffer: %s", self.tcp_buffer)
-            self._reset_tcp_pos()
+            raw_msg = self.tcp_buffer[message_pos : message_pos + message_size]
+            self.tcp_buffer = self.tcp_buffer[message_pos + message_size :]
+            try:
+                self._put_message(raw_msg)
+            except Exception:
+                # The frame boundaries are known, so one undecodable message
+                # does not poison the messages after it.
+                self.log.exception("QUEUE - discarding undecodable debugpy message")
 
     async def get_message(self):
         """Get a message from the queue."""
@@ -230,11 +248,13 @@ class DebugpyClient:
             ensure_ascii=False,
             allow_nan=False,
         )
-        content_length = str(len(content))
-        buf = (DebugpyMessageQueue.HEADER + content_length + DebugpyMessageQueue.SEPARATOR).encode(
-            "ascii"
+        buf = (
+            DebugpyMessageQueue.HEADER
+            + b" "
+            + str(len(content)).encode("ascii")
+            + DebugpyMessageQueue.SEPARATOR
+            + content
         )
-        buf += content
         self.log.debug("DEBUGPYCLIENT:")
         self.log.debug(self.routing_id)
         self.log.debug(buf)

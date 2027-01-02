@@ -220,8 +220,10 @@ class IPythonKernel(KernelBase):
         from .debugger import _is_debugpy_available
 
         if _is_debugpy_available:
-            # The first frame is the socket id, we can drop it
-            frame = msg[1].bytes.decode("utf-8")
+            # The first frame is the socket id, we can drop it. Keep the
+            # payload as bytes: a TCP chunk may split a multi-byte UTF-8
+            # character, and Content-Length counts bytes.
+            frame = msg[1].bytes
             self.log.debug("Debugpy received: %s", frame)
             self.debugger.tcp_client.receive_dap_frame(frame)
 
